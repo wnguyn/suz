@@ -35,6 +35,8 @@ impl LibrarySort {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedCommand {
     Sort(LibrarySort),
+    AlbumTop,
+    AlbumBottom,
     Connect {
         url: String,
     },
@@ -108,9 +110,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Enter username and password in the next prompts",
     ),
     spec("serverlist", "", "List saved servers"),
-    spec("serveruse", "<name>", "Switch server"),
-    spec("serveradd", "<name>", "Save a server using prompts"),
-    spec("serverremove", "<name>", "Remove a saved server"),
+    spec("serveruse", " <name>", "Switch server"),
+    spec("serveradd", " <name>", "Save a server using prompts"),
+    spec("serverremove", " <name>", "Remove a saved server"),
+    spec("gu", "", "Jump to the top of the album list"),
+    spec("gd", "", "Jump to the bottom of the album list"),
     spec("updt", "", "Sync the full library from Navidrome"),
     spec("disconnect", "", "Disconnect and keep the local cache"),
     spec("n", "", "Next track"),
@@ -139,16 +143,16 @@ pub fn parse(input: &str) -> Result<ParsedCommand, String> {
         .unwrap_or(input.trim())
         .trim();
     let lower = input.to_ascii_lowercase();
-    for prefix in ["serveruse", "serveradd", "serverremove"] {
+    for prefix in ["serveruse", "serveradd", "severadd", "serverremove"] {
         if lower.starts_with(prefix) {
             let raw = &input[prefix.len()..];
-            if raw.is_empty() || raw.starts_with(char::is_whitespace) {
-                return Err(format!("usage: :{prefix}<name>"));
+            if !raw.starts_with(char::is_whitespace) {
+                return Err(format!("usage: :{prefix} <name>"));
             }
-            let name = raw.to_owned();
+            let name = raw.trim_start().to_owned();
             return Ok(match prefix {
                 "serveruse" => C::ServerUse { name },
-                "serveradd" => C::ServerAdd { name },
+                "serveradd" | "severadd" => C::ServerAdd { name },
                 _ => C::ServerRemove { name },
             });
         }
@@ -190,6 +194,8 @@ pub fn parse(input: &str) -> Result<ParsedCommand, String> {
     }
     Ok(match lower.as_str() {
         "bg" => C::Background,
+        "gu" => C::AlbumTop,
+        "gd" => C::AlbumBottom,
         "rpt" => C::CycleRepeat,
         "rptoff" => C::Repeat {
             mode: RepeatSetting::Off,
@@ -232,8 +238,8 @@ pub fn suggestions(input: &str) -> Vec<Suggestion> {
         .map(|s| Suggestion {
             display: s.display_usage(),
             detail: s.summary.into(),
-            fill: if s.name == "connect" {
-                "connect ".into()
+            fill: if s.usage.starts_with(' ') {
+                format!("{} ", s.name)
             } else {
                 s.name.to_owned()
             },
@@ -293,6 +299,8 @@ mod tests {
             ("srtr", Sort(LibrarySort::Random)),
             ("q", Quit),
             ("bg", Background),
+            (":gu", AlbumTop),
+            (":gd", AlbumBottom),
             ("rpt", CycleRepeat),
             (
                 "rptone",
@@ -343,10 +351,26 @@ mod tests {
         assert_eq!(suggestions("con")[0].fill, "connect ");
     }
     #[test]
+    fn server_names_require_a_separator() {
+        for cmd in ["serveradd", "serveruse", "serverremove"] {
+            assert_eq!(suggestions(cmd)[0].fill, format!("{cmd} "));
+            assert!(parse(&format!("{cmd}Work")).is_err());
+            assert!(parse(&format!("{cmd} ")).is_err());
+        }
+        for cmd in ["serveradd", "severadd"] {
+            assert_eq!(
+                parse(&format!(":{cmd}  Home Music")),
+                Ok(ParsedCommand::ServerAdd {
+                    name: "Home Music".into()
+                })
+            );
+        }
+    }
+    #[test]
     fn connect_accepts_only_a_url() {
         assert!(parse("connect a b c").is_err());
         assert!(parse("connect").is_err());
-        assert!(!parse("serveraddWork").unwrap().record_in_history());
+        assert!(!parse("serveradd Work").unwrap().record_in_history());
         assert!(!parse("connect localhost").unwrap().record_in_history());
         assert_eq!(
             parse("connect https://site/music"),
@@ -355,7 +379,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse("serveruseHome Music"),
+            parse("serveruse Home Music"),
             Ok(ParsedCommand::ServerUse {
                 name: "Home Music".into()
             })

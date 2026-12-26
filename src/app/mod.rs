@@ -199,13 +199,15 @@ pub struct SuzApp {
     pub search: String,
     pub search_editing: bool,
     pub selected_album: Option<i64>,
-    pub center_rows: Vec<CenterRow>,
     pub track_rows: crate::track_rows::TrackRows,
+    pub pressed_row: Option<CenterRow>,
     pub scroll: crate::library_scroll::LibraryScroll,
 
     pub queue: Vec<QueueItem>,
     pub current: Option<Current>,
     pub queue_rows: Vec<QueueRow>,
+    pub queue_text: crate::track_rows::TrackRows,
+    pub queue_tail: Option<(Option<Current>, usize, u32)>,
     pub queue_list_state: ListState,
     pub queue_shuffle: bool,
     pub transcode: bool,
@@ -290,13 +292,15 @@ impl SuzApp {
             search: String::new(),
             search_editing: false,
             selected_album: None,
-            center_rows: Vec::new(),
             track_rows: Default::default(),
+            pressed_row: None,
             scroll: Default::default(),
             queue: Vec::new(),
             current: None,
             queue_rows: Vec::new(),
-            queue_list_state: ListState::new(0, ListAlignment::Top, px(600.)),
+            queue_text: Default::default(),
+            queue_tail: None,
+            queue_list_state: ListState::new(0, ListAlignment::Top, px(168.)),
             queue_shuffle: false,
             transcode: false,
             stream_label: None,
@@ -356,14 +360,26 @@ impl SuzApp {
         }
 
         let task = cx.spawn(async move |this, cx| {
+            let mut interval_ms = 33;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(interval_ms))
                     .await;
                 let alive = this.update(cx, |app, cx| {
                     if app.tick(cx) {
                         cx.notify();
                     }
+                    // Scrolling and animations use frame callbacks, not this timer.
+                    interval_ms = if app.pending_seek.is_some()
+                        || app.status == PlaybackState::Loading
+                    {
+                        16
+                    } else if app.status == PlaybackState::Playing || app.volume_hud_until.is_some()
+                    {
+                        33
+                    } else {
+                        100
+                    };
                 });
                 if alive.is_err() {
                     break;
@@ -582,24 +598,22 @@ impl SuzApp {
 
     fn rebuild_visible(&mut self) {
         let query = self.search.trim().to_lowercase();
-        self.visible = self
-            .order
-            .iter()
-            .filter(|index| {
-                let album = &self.library[**index];
-                if query.is_empty() {
-                    return true;
-                }
-                album.name.to_lowercase().contains(&query)
-                    || album.artist.to_lowercase().contains(&query)
-                    || album.year.is_some_and(|y| y.to_string().contains(&query))
-                    || album
-                        .tracks
-                        .iter()
-                        .any(|track| track.title.to_lowercase().contains(&query))
-            })
-            .copied()
-            .collect();
+        self.visible.clear();
+        if query.is_empty() {
+            self.visible.extend_from_slice(&self.order);
+        } else {
+            self.visible
+                .extend(self.order.iter().copied().filter(|&index| {
+                    let album = &self.library[index];
+                    album.name.to_lowercase().contains(&query)
+                        || album.artist.to_lowercase().contains(&query)
+                        || album.year.is_some_and(|y| y.to_string().contains(&query))
+                        || album
+                            .tracks
+                            .iter()
+                            .any(|track| track.title.to_lowercase().contains(&query))
+                }));
+        }
         if let Some(selected) = self.selected_album {
             if !self
                 .visible
@@ -609,27 +623,23 @@ impl SuzApp {
                 self.selected_album = None;
             }
         }
-        self.center_rows.clear();
         self.track_rows = Default::default();
-        self.scroll.rows.clear();
-        self.scroll.albums.clear();
-        let mut y = 0.;
-        for index in &self.visible {
-            self.scroll.albums.push(y);
-            self.scroll.rows.push(y);
-            y += crate::library_scroll::ALBUM;
-            self.center_rows
-                .push(CenterRow::Album { album_idx: *index });
-            for track_index in 0..self.library[*index].tracks.len() {
-                self.scroll.rows.push(y);
-                y += crate::library_scroll::TRACK;
-                self.center_rows.push(CenterRow::Track {
-                    album_idx: *index,
-                    track_index,
-                });
+        self.pressed_row = None;
+        self.scroll
+            .layout(self.visible.iter().map(|&i| self.library[i].tracks.len()));
+    }
+
+    pub fn center_row(&self, ix: usize) -> Option<CenterRow> {
+        let (album, offset) = self.scroll.row(ix)?;
+        let album_idx = *self.visible.get(album)?;
+        Some(if offset == 0 {
+            CenterRow::Album { album_idx }
+        } else {
+            CenterRow::Track {
+                album_idx,
+                track_index: offset - 1,
             }
-        }
-        self.scroll.rows.push(y);
+        })
     }
 
     fn rebuild_rows(&mut self, _cx: &mut Context<Self>) {
@@ -638,6 +648,8 @@ impl SuzApp {
 
     fn rebuild_queue_rows(&mut self, _cx: &mut Context<Self>) {
         self.queue_rows.clear();
+        self.queue_text = Default::default();
+        self.queue_tail = None;
         for queue_index in 0..self.queue.len() {
             let Some(track_count) = self
                 .queue_album(queue_index)
@@ -918,18 +930,19 @@ impl SuzApp {
         let Some(current) = self.current else {
             return false;
         };
-        let Some(queued) = self.queue_album(current.queue_index) else {
+        if self
+            .queue
+            .get(current.queue_index)
+            .map(|item| item.album_id)
+            != Some(album_id)
+        {
             return false;
-        };
-        queued.id == album_id
-            && queued
-                .tracks
-                .get(current.track_index)
-                .is_some_and(|playing| {
-                    self.album_by_id(album_id)
-                        .and_then(|album| album.tracks.get(track_index))
-                        .is_some_and(|track| track.remote_id == playing.remote_id)
-                })
+        }
+        self.current_track_ref().is_some_and(|(_, playing, _, _)| {
+            self.album_by_id(album_id)
+                .and_then(|album| album.tracks.get(track_index))
+                .is_some_and(|track| track.remote_id == playing.remote_id)
+        })
     }
 
     fn current_album_id(&self) -> Option<i64> {
@@ -2286,15 +2299,8 @@ impl SuzApp {
             match key {
                 "up" => {
                     if let Some(album_id) = self.selected_album {
-                        let row = self.center_rows.iter().position(|row| match row {
-                            CenterRow::Album { album_idx } => {
-                                self.library[*album_idx].id == album_id
-                            }
-                            _ => false,
-                        });
-                        if let Some(row) = row {
+                        if self.selected_position().is_some() {
                             self.queue_album_next(album_id, cx);
-                            let _ = row;
                         }
                     }
                 }
@@ -2465,6 +2471,17 @@ impl SuzApp {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         match command {
+            ParsedCommand::AlbumTop | ParsedCommand::AlbumBottom => {
+                let album = if command == ParsedCommand::AlbumBottom {
+                    self.scroll.jump_bottom();
+                    self.visible.last()
+                } else {
+                    self.scroll.reset();
+                    self.visible.first()
+                };
+                self.selected_album = album.map(|&i| self.library[i].id);
+                cx.notify();
+            }
             ParsedCommand::Connect { url } => {
                 let base = normalize_base_url(&url).map_err(|e| e.to_string())?;
                 self.open_command("", window, cx);

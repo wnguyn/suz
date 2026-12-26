@@ -11,19 +11,15 @@ pub struct Server {
     pub password: String,
 }
 
+/// Playback and display data only. The parent album owns server/cover IDs;
+/// disc and row IDs are needed for SQLite ordering, not after loading.
 #[derive(Clone, Debug)]
 pub struct Track {
-    pub id: i64,
-    pub server_id: i64,
-    pub album_id: i64,
     pub remote_id: String,
     pub title: String,
-    pub artist: String,
-    pub album: String,
+    pub artist: std::sync::Arc<str>,
     pub track_number: Option<i64>,
-    pub disc_number: Option<i64>,
     pub duration: u32,
-    pub cover_id: Option<String>,
 }
 
 impl Track {

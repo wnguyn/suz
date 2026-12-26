@@ -22,9 +22,10 @@ pub type SharedClient = Arc<Mutex<Option<SubsonicClient>>>;
 pub(crate) const MEMORY_CAPACITY: usize = 72;
 const MAX_CONCURRENT_FETCHES: usize = 6;
 // A whole screen of covers can change between frames during a fling. Keep
-// tiny stand-ins independent of the full thumbnail cache (2.5 MiB max).
+// tiny stand-ins independent of the full thumbnail cache (1.5 MiB max).
 const PREVIEW_EDGE: u32 = 32;
-const PREVIEW_LIMIT: usize = 640;
+const PREVIEW_LIMIT: usize = 384;
+const WARM_LIMIT: usize = 160;
 const PREVIEW_BATCH: usize = 16;
 // 72 BGRA thumbnails at 160px use at most 7.04 MiB before GPU upload.
 const DECODE_EDGE: u32 = 160;
@@ -114,6 +115,9 @@ pub struct ArtworkStore {
     slots: HashMap<ArtKey, Slot, RandomState>,
     player: Option<(ArtKey, PlayerArt)>,
     previews: HashMap<ArtKey, Arc<RenderImage>, RandomState>,
+    // A tiny preview can otherwise keep a whole GPU atlas page alive long
+    // after every full-size tile on the page has been evicted.
+    painted_previews: HashMap<usize, (u64, Arc<RenderImage>), RandomState>,
     preview_task: Option<Task<()>>,
     metadata_scan: Option<Task<()>>,
     ready: usize,
@@ -150,6 +154,7 @@ impl ArtworkStore {
             slots: HashMap::default(),
             player: None,
             previews: HashMap::default(),
+            painted_previews: HashMap::default(),
             preview_task: None,
             metadata_scan: None,
             ready: 0,
@@ -243,6 +248,7 @@ impl ArtworkStore {
 
     fn clear_previews(&mut self, cx: &mut App) {
         self.preview_task = None;
+        self.painted_previews.clear();
         for (_, image) in self.previews.drain() {
             cx.drop_image(image, None);
         }
@@ -257,24 +263,23 @@ impl ArtworkStore {
         cx: &mut Context<Self>,
     ) {
         self.preview_task = None;
+        // Warm a few screens, not the entire budget. Fill the rest from
+        // thumbnails decoded for browsing, without a second disk read.
         let keys: Vec<_> = order
             .iter()
+            .take(WARM_LIMIT)
             .filter_map(|&idx| {
                 let album = &library[idx];
                 let track = album.tracks.first().map(|track| track.remote_id.as_str());
-                let key = cover_key(
-                    album.server_id,
-                    album.cover_id.as_deref(),
-                    &album.remote_id,
-                    track,
-                )?;
-                if self
-                    .previews
-                    .contains_key(&CoverRef(key.server_id, &key.cover_id))
-                {
+                let id = lookup_id(album.cover_id.as_deref(), &album.remote_id, track)?;
+                let key = CoverRef(album.server_id, &id);
+                if self.previews.contains_key(&key) || self.slots.contains_key(&key) {
                     return None;
                 }
-                Some(key)
+                Some(ArtKey {
+                    server_id: album.server_id,
+                    cover_id: id.into_owned(),
+                })
             })
             .take(PREVIEW_LIMIT.saturating_sub(self.previews.len()))
             .collect();
@@ -323,12 +328,25 @@ impl ArtworkStore {
 
     /// Dropping a stale GPUI task also withdraws its queued network permit.
     /// Allow a frame of grace for late-rendered queue rows.
-    pub fn begin_frame(&mut self, viewport: usize, cx: &mut Context<Self>) {
+    pub fn begin_frame(
+        &mut self,
+        viewport: usize,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         // A tall mosaic must not evict its own visible covers on every repaint.
         self.capacity = MEMORY_CAPACITY.max(viewport + 16);
-        self.evict(cx);
+        self.evict(cx, Some(window));
         self.frame += 1;
         let frame = self.frame;
+        self.painted_previews.retain(|_, (last, image)| {
+            if frame - *last <= 2 {
+                return true;
+            }
+            // Keep the CPU copy for a reversal, but release its atlas entry.
+            let _ = window.drop_image(image.clone());
+            false
+        });
         self.slots.retain(|_, slot| match slot {
             Slot::Loading { last_frame, .. } => frame - *last_frame <= 2,
             _ => true,
@@ -465,8 +483,37 @@ impl ArtworkStore {
         })
     }
 
-    /// Returns the decoded image if ready, otherwise starts loading it and
-    /// schedules a repaint of `requester` when it arrives.
+    fn preview(&mut self, key: &CoverRef<'_>) -> Option<Arc<RenderImage>> {
+        let image = self.previews.get(key)?;
+        self.painted_previews
+            .entry(image.id.0)
+            .or_insert_with(|| (self.frame, image.clone()))
+            .0 = self.frame;
+        Some(image.clone())
+    }
+
+    /// Passing tiles may reuse a preview until the scroll settles.
+    pub fn tile(
+        &mut self,
+        album: &crate::model::Album,
+        passing: bool,
+        requester: EntityId,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        let track = album.tracks.first().map(|t| t.remote_id.as_str());
+        let id = lookup_id(album.cover_id.as_deref(), &album.remote_id, track)?;
+        let key = CoverRef(album.server_id, &id);
+        // Never replace a sharp image with a preview or interrupt an active
+        // fetch. The settling frame upgrades every tile still on screen.
+        if passing && !self.slots.contains_key(&key) {
+            if let Some(preview) = self.preview(&key) {
+                return Some(preview);
+            }
+        }
+        self.request(album.server_id, &id, track, Some(requester), cx)
+            .or_else(|| self.preview(&key))
+    }
+
     pub fn get(
         &mut self,
         server_id: i64,
@@ -480,7 +527,7 @@ impl ArtworkStore {
         // finishes, so a cache hit never suppresses the final repaint.
         let id = lookup_id(cover_id, album_id, track_id)?;
         self.request(server_id, &id, track_id, Some(requester), cx)
-            .or_else(|| self.previews.get(&CoverRef(server_id, &id)).cloned())
+            .or_else(|| self.preview(&CoverRef(server_id, &id)))
     }
 
     /// Warm the cache without scheduling a redraw for offscreen artwork.
@@ -573,6 +620,7 @@ impl ArtworkStore {
         let metadata_permits = self.metadata_permits.clone();
         let tokio = self.tokio.clone();
         let direct = !is_metadata_cover(&key.cover_id);
+        let want_preview = self.previews.len() < PREVIEW_LIMIT && !self.previews.contains_key(&key);
         cx.spawn(async move |this, cx| {
             let db_cached = db.clone();
             let key_cached = key.clone();
@@ -586,15 +634,18 @@ impl ArtworkStore {
                         .load_cover_art(key_cached.server_id, &key_cached.cover_id)
                         .ok()
                         .flatten()
-                        .map(|bytes| decode_image(&bytes, DECODE_EDGE))
+                        .map(|bytes| decode_thumbnail(&bytes, want_preview))
                 })
                 .await;
 
             let mut preview = None;
             let result = match cached {
-                Some(Ok(decoded)) => Ok(decoded),
+                Some((Ok(decoded), small)) => {
+                    preview = small;
+                    Ok(decoded)
+                }
                 // A corrupt disk entry should be replaced, not cached as a failure.
-                Some(Err(_)) | None => {
+                Some((Err(_), _)) | None => {
                     let network_result = if direct {
                         // Speculation can occupy at most two network slots. If a
                         // cover becomes visible, promote the existing request in place.
@@ -642,9 +693,7 @@ impl ArtworkStore {
                                 let Ok(permit) = decoders.clone().acquire_owned().await else { return };
                                 let (result, small) = cx.background_spawn(async move {
                                     let _permit = permit;
-                                    let result = decode_image(&bytes, DECODE_EDGE);
-                                    let small = result.as_deref().ok().and_then(quick_preview);
-                                    (result, small)
+                                    decode_thumbnail(&bytes, want_preview)
                                 }).await;
                                 preview = small;
                                 result
@@ -669,9 +718,7 @@ impl ArtworkStore {
                                 let Ok(permit) = decoders.clone().acquire_owned().await else { return };
                                 let (result, small) = cx.background_spawn(async move {
                                     let _permit = permit;
-                                    let result = decode_image(&bytes, DECODE_EDGE);
-                                    let small = result.as_deref().ok().and_then(quick_preview);
-                                    (result, small)
+                                    decode_thumbnail(&bytes, want_preview)
                                 }).await;
                                 preview = small;
                                 result
@@ -726,10 +773,10 @@ impl ArtworkStore {
             }
             _ => {}
         }
-        self.evict(cx);
+        self.evict(cx, None);
     }
 
-    fn evict(&mut self, cx: &mut Context<Self>) {
+    fn evict(&mut self, cx: &mut Context<Self>, mut window: Option<&mut gpui::Window>) {
         while self.ready > self.capacity {
             let oldest = self
                 .slots
@@ -743,7 +790,7 @@ impl ArtworkStore {
             let Some(key) = oldest else { break };
             if let Some(Slot::Ready { image, .. }) = self.slots.remove(&key) {
                 self.ready -= 1;
-                cx.drop_image(image, None);
+                cx.drop_image(image, window.as_deref_mut());
             }
         }
     }
@@ -845,10 +892,21 @@ async fn fetch_embedded_cover(
     Ok(data)
 }
 
-/// Newly downloaded covers are already BGRA. Sample those pixels directly
-/// so returning to a new album doesn't need a second compressed-image decode.
-fn quick_preview(image: &RenderImage) -> Option<Arc<RenderImage>> {
-    scaled_cover(image, PREVIEW_EDGE)
+/// Sample the decoded BGRA pixels once, only when there's cache space.
+fn decode_thumbnail(
+    bytes: &[u8],
+    want_preview: bool,
+) -> (Result<Arc<RenderImage>, String>, Option<Arc<RenderImage>>) {
+    let image = decode_image(bytes, DECODE_EDGE);
+    let preview = if want_preview {
+        image
+            .as_deref()
+            .ok()
+            .and_then(|image| scaled_cover(image, PREVIEW_EDGE))
+    } else {
+        None
+    };
+    (image, preview)
 }
 
 fn scaled_cover(image: &RenderImage, edge: u32) -> Option<Arc<RenderImage>> {
@@ -956,7 +1014,10 @@ mod tests {
             decode_image(&png, DECODE_EDGE).unwrap().size(0)
         );
         assert_eq!(&thumbnail.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
-        let preview = quick_preview(&image).unwrap();
+        let (decoded, preview) = decode_thumbnail(&png, true);
+        assert_eq!(decoded.unwrap().size(0), thumbnail.size(0));
+        assert!(decode_thumbnail(&png, false).1.is_none());
+        let preview = preview.unwrap();
         let small = preview.size(0);
         assert_eq!((small.width.0, small.height.0), (32, 16));
         assert_eq!(&preview.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);

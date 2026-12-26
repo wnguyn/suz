@@ -326,47 +326,41 @@ impl Db {
             })?;
             albums = rows.collect::<std::result::Result<Vec<_>, _>>()?;
         }
-        let mut index: HashMap<i64, usize> = albums
+        let index: HashMap<i64, usize> = albums
             .iter()
             .enumerate()
             .map(|(i, album)| (album.id, i))
             .collect();
-        let mut tracks_by_album: HashMap<i64, Vec<Track>> = HashMap::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT id, server_id, album_id, remote_id, title, artist, album,
-                        track_number, disc_number, duration, cover_id
+                "SELECT album_id, remote_id, title, artist, track_number, duration
                  FROM tracks WHERE server_id = ?1
                  ORDER BY album_id, COALESCE(disc_number, 1), COALESCE(track_number, 0), id",
             )?;
-            let rows = stmt.query_map([server_id], |row| {
-                Ok(Track {
-                    id: row.get(0)?,
-                    server_id: row.get(1)?,
-                    album_id: row.get(2)?,
-                    remote_id: row.get(3)?,
-                    title: row.get(4)?,
-                    artist: row.get(5)?,
-                    album: row.get(6)?,
-                    track_number: row.get(7)?,
-                    disc_number: row.get(8)?,
-                    duration: row.get(9)?,
-                    cover_id: row.get(10)?,
-                })
-            })?;
-            for track in rows {
-                let track = track?;
-                tracks_by_album
-                    .entry(track.album_id)
-                    .or_default()
-                    .push(track);
+            let mut rows = stmt.query([server_id])?;
+            while let Some(row) = rows.next()? {
+                let Some(&i) = index.get(&row.get::<_, i64>(0)?) else {
+                    continue;
+                };
+                let tracks = &mut albums[i].tracks;
+                // Read the artist directly from SQLite and share repeated names
+                // without allocating a String for every song on an album.
+                let name = row.get_ref(3)?.as_str()?;
+                let artist = match tracks.last() {
+                    Some(prev) if prev.artist.as_ref() == name => prev.artist.clone(),
+                    _ => name.into(),
+                };
+                tracks.push(Track {
+                    remote_id: row.get(1)?,
+                    title: row.get(2)?,
+                    artist,
+                    track_number: row.get(4)?,
+                    duration: row.get(5)?,
+                });
             }
         }
-        for (i, album) in albums.iter_mut().enumerate() {
-            if let Some(tracks) = tracks_by_album.remove(&album.id) {
-                album.tracks = tracks;
-            }
-            index.insert(album.id, i);
+        for album in &mut albums {
+            album.tracks.shrink_to_fit();
         }
         Ok(albums)
     }
@@ -825,6 +819,29 @@ mod tests {
         assert_eq!(db.load_queue(id).unwrap()[0].album_id, album_id);
         assert_eq!(db.get_i64("position_ms"), Some(3));
         assert!(db.remove_server("home").unwrap());
+    }
+
+    #[test]
+    fn compact_tracks_share_repeated_artists_and_keep_disc_order() {
+        let db = temp_db("artists");
+        let id = db
+            .upsert_server("test", "http://localhost", "a", "b")
+            .unwrap()
+            .id;
+        let mut album = sample_album("a1", "First");
+        let mut guest = album.tracks[0].clone();
+        guest.remote_id = "guest".into();
+        guest.disc_number = Some(2);
+        guest.artist = "Guest Artist".into();
+        album.tracks.insert(0, guest);
+        db.sync_library(id, &[album]).unwrap();
+        let library = db.load_library(id).unwrap();
+        let tracks = &library[0].tracks;
+        assert_eq!(tracks.len(), 3);
+        assert!(std::sync::Arc::ptr_eq(&tracks[0].artist, &tracks[1].artist));
+        assert_eq!(&*tracks[0].artist, "Artist");
+        assert_eq!(&*tracks[2].artist, "Guest Artist");
+        assert_eq!(tracks[2].remote_id, "guest");
     }
 
     #[test]

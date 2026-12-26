@@ -6,10 +6,10 @@ use gpui::{
     Svg, Window,
 };
 
-use crate::app::{layout_widths, CenterRow, DragSplit, QueueRow, SuzApp, SPLITTER_WIDTH};
+use crate::app::{layout_widths, DragSplit, QueueRow, SuzApp, SPLITTER_WIDTH};
 use crate::assets::IconName;
 use crate::commands::{self, COMMANDS};
-use crate::library_scroll::{ALBUM, HEADER, TRACK};
+use crate::library_scroll::HEADER;
 use crate::model::{format_duration, format_left};
 use crate::theme::{ActiveTheme, Theme};
 
@@ -94,7 +94,7 @@ impl SuzApp {
         // Include the partially clipped row at the far edge.
         let covers = ((content_height / tile).ceil() as usize + 1) * columns;
         self.artwork.update(cx, |store, cx| {
-            store.begin_frame(covers.min(self.visible.len()), cx)
+            store.begin_frame(covers.min(self.visible.len()), window, cx)
         });
         if self.scroll.frame(now, content_height, grid_height) || animating {
             window.request_animation_frame();
@@ -322,6 +322,7 @@ impl SuzApp {
         // when a search is active). Only visible rows are built.
         let row_count = display.len().div_ceil(columns);
         let offset_y = self.scroll.grid_y();
+        let passing = self.scroll.passing_tiles(tile);
         let first_row = ((offset_y / tile).floor() as usize).min(row_count.saturating_sub(1));
         let last_row = (((offset_y + height) / tile).ceil() as usize).clamp(first_row, row_count);
         let top_spacer = first_row as f32 * tile;
@@ -341,24 +342,14 @@ impl SuzApp {
                     let bottom = self.scroll.albums.get(ix + 1).copied().unwrap_or(f32::MAX);
                     let distance = (top - focus).max(focus - bottom).max(0.);
                     let shade = 0.62 * (distance / (height * 0.55)).min(1.);
-                    (
-                        store.get(
-                            album.server_id,
-                            album.cover_id.as_deref(),
-                            &album.remote_id,
-                            album.tracks.first().map(|track| track.remote_id.as_str()),
-                            requester,
-                            cx,
-                        ),
-                        shade,
-                    )
+                    (store.tile(album, passing, requester, cx), shade)
                 })
                 .collect::<Vec<_>>();
             // Prime the next screen before it enters view, with a bias toward
             // downward scrolling at rest. Reuse spare slots at either boundary.
             let budget = crate::artwork::MEMORY_CAPACITY
                 .saturating_sub(visible.len() + 16)
-                .min(5 * columns);
+                .min(if passing { columns } else { 5 * columns });
             let desired_after = match self.scroll.direction() {
                 std::cmp::Ordering::Greater => budget,
                 std::cmp::Ordering::Less => 0,
@@ -507,62 +498,7 @@ impl SuzApp {
                 )
                 .into_any_element()
         } else {
-            let y = self.scroll.y;
-            let offsets = &self.scroll.rows;
-            let first = offsets.partition_point(|&p| p <= y).saturating_sub(1);
-            let end = offsets
-                .partition_point(|&p| p < y + height - HEADER)
-                .min(self.center_rows.len());
-            self.track_rows.viewport(width, first, end);
-            // Spread shaping over preceding frames instead of doing an entire
-            // album at the boundary. Reuse the normal bounded row cache.
-            let up = self.scroll.direction() == std::cmp::Ordering::Less;
-            for distance in 0..12 {
-                let ix = if up {
-                    let Some(ix) = first.checked_sub(distance + 1) else {
-                        break;
-                    };
-                    ix
-                } else {
-                    end + distance
-                };
-                let Some(&CenterRow::Track {
-                    album_idx,
-                    track_index,
-                }) = self.center_rows.get(ix)
-                else {
-                    continue;
-                };
-                if self.track_rows.contains(ix) {
-                    continue;
-                }
-                let album = &self.library[album_idx];
-                let track = &album.tracks[track_index];
-                if !crate::theme::has_cjk(&track.title) && !crate::theme::has_cjk(&track.artist) {
-                    continue;
-                }
-                let current = self.is_current_track(album.id, track_index);
-                self.track_rows.get(
-                    ix,
-                    track,
-                    track_index,
-                    &album.artist,
-                    current,
-                    theme,
-                    window,
-                );
-                break;
-            }
-            div()
-                .absolute()
-                .top(px(offsets[first] - y))
-                .w_full()
-                .flex()
-                .flex_col()
-                .children(
-                    (first..end).map(|ix| self.render_center_row(ix, requester, theme, window, cx)),
-                )
-                .into_any_element()
+            self.library_canvas(width, height - HEADER, requester, theme, window, cx)
         };
 
         div()
@@ -742,172 +678,6 @@ impl SuzApp {
             )
     }
 
-    fn render_center_row(
-        &mut self,
-        ix: usize,
-        requester: EntityId,
-        theme: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(row) = self.center_rows.get(ix).copied() else {
-            return div().into_any_element();
-        };
-        match row {
-            CenterRow::Album { album_idx } => {
-                let Some(album) = self.library.get(album_idx) else {
-                    return div().into_any_element();
-                };
-                let album_id = album.id;
-                let server_id = album.server_id;
-                let cover_id = album.cover_id.clone();
-                let album_remote = album.remote_id.clone();
-                let track_remote = album.tracks.first().map(|track| track.remote_id.clone());
-                let display_name = album.display_name();
-                let artist_name = album.artist.clone();
-                let selected = self.selected_album == Some(album_id);
-                let image = self.artwork.update(cx, |store, cx| {
-                    store.get(
-                        server_id,
-                        cover_id.as_deref(),
-                        &album_remote,
-                        track_remote.as_deref(),
-                        requester,
-                        cx,
-                    )
-                });
-                let cover: AnyElement = match image {
-                    Some(image) => img(image)
-                        .size(px(44.))
-                        .flex_none()
-                        .object_fit(ObjectFit::Cover)
-                        .into_any_element(),
-                    None => div()
-                        .size(px(44.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(0x1a1a1a))
-                        .child(icon(
-                            IconName::MusicNote,
-                            15.0,
-                            theme.text_muted.opacity(0.5),
-                        ))
-                        .into_any_element(),
-                };
-                div()
-                    .id(("center-album", album_id as u64))
-                    .w_full()
-                    .h(px(ALBUM))
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .pt(px(6.))
-                    .pl(px(16.))
-                    .pr(px(16.))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.queue_add_album(album_id, cx);
-                        }),
-                    )
-                    .when(selected, |s| s.bg(hsla(0., 0., 1., 0.035)))
-                    .hover(|s| s.bg(theme.hover))
-                    .on_click(
-                        cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
-                            this.on_album_clicked(album_id, event.click_count(), cx);
-                        }),
-                    )
-                    .child(cover)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .ml(px(11.))
-                            .pt(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .line_height(px(21.))
-                                    .w_full()
-                                    .font_family(theme.family_for(&display_name))
-                                    .font_weight(FontWeight::LIGHT)
-                                    .text_color(theme.text_bright)
-                                    .one_line()
-                                    .child(display_name),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(2.))
-                                    .w_full()
-                                    .font_family(theme.family_for(&artist_name))
-                                    .text_size(px(13.))
-                                    .line_height(px(17.))
-                                    .text_color(theme.text_secondary)
-                                    .one_line()
-                                    .child(artist_name),
-                            ),
-                    )
-                    .into_any_element()
-            }
-            CenterRow::Track {
-                album_idx,
-                track_index,
-            } => {
-                let Some(album) = self.library.get(album_idx) else {
-                    return div().into_any_element();
-                };
-                let Some(track) = album.tracks.get(track_index) else {
-                    return div().into_any_element();
-                };
-                let album_id = album.id;
-                let current = self.is_current_track(album_id, track_index);
-                let row = self.track_rows.get(
-                    ix,
-                    track,
-                    track_index,
-                    &album.artist,
-                    current,
-                    theme,
-                    window,
-                );
-                div()
-                    .id(("center-track", track.id as u64))
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.enqueue_song(album_id, track_index, cx);
-                        }),
-                    )
-                    .w_full()
-                    .h(px(TRACK))
-                    .flex_none()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.on_track_clicked(album_id, track_index, cx);
-                    }))
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, cx| {
-                                row.paint(bounds, window, cx);
-                            },
-                        )
-                        .size_full(),
-                    )
-                    .into_any_element()
-            }
-        }
-    }
-
     // ------------------------------------------------------------------ right
 
     fn render_right(
@@ -944,6 +714,10 @@ impl SuzApp {
         } else {
             let entity = cx.entity();
             let list_state = self.queue_list_state.clone();
+            let first = list_state.logical_scroll_top().item_ix;
+            // Outer row padding (24) plus inner padding (18).
+            self.queue_text
+                .viewport(width - 42., first, first + (height / 28.).ceil() as usize);
             list(list_state, move |ix, window, cx| {
                 entity.update(cx, |app, cx| app.render_queue_row(ix, window, cx))
             })
@@ -980,27 +754,23 @@ impl SuzApp {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let cover_meta = self
-            .current_track_ref()
-            .map(|(album, track, _, _)| (album.remote_id.clone(), track.remote_id.clone()));
-        let current = self.current_track_ref().map(|(album, track, _, _)| {
+        let playing = self.current_track_ref();
+        let player_cover = playing.map(|(album, track, _, _)| {
             (
                 album.server_id,
-                album.cover_id.clone(),
-                album.display_name(),
-                track.clone(),
+                album.cover_id.as_deref(),
+                album.remote_id.as_str(),
+                Some(track.remote_id.as_str()),
             )
         });
-        let player_cover = current.as_ref().zip(cover_meta.as_ref()).map(
-            |((server_id, cover, _, _), (album_id, track_id))| {
-                (
-                    *server_id,
-                    cover.as_deref(),
-                    album_id.as_str(),
-                    Some(track_id.as_str()),
-                )
-            },
-        );
+        let current = playing.map(|(album, track, _, _)| {
+            (
+                track.title.clone(),
+                track.artist.to_string(),
+                album.display_name(),
+                track.duration,
+            )
+        });
         let image = self.artwork.update(cx, |store, cx| {
             store.player_cover(player_cover, requester, cx)
         });
@@ -1039,33 +809,28 @@ impl SuzApp {
         let seek_mt = (cover * 0.055).clamp(6.0, 14.0);
         let controls_mt = (cover * 0.035).clamp(4.0, 10.0);
 
-        let (title, artist, album_name) = match &current {
-            Some((_, _, album_name, track)) => (
-                track.title.clone(),
-                track.artist.clone(),
-                album_name.clone(),
-            ),
+        let has_track = current.is_some();
+        let (title, artist, album_name, seconds) = match current {
+            Some(info) => info,
             None => (
                 "Nothing playing".to_string(),
                 "Select an album to begin".to_string(),
                 "Press : for commands".to_string(),
+                0,
             ),
         };
 
         let duration_ms = if self.duration_ms > 0 {
             self.duration_ms
         } else {
-            current
-                .as_ref()
-                .map(|(_, _, _, track)| track.duration as u64 * 1000)
-                .unwrap_or(0)
+            seconds as u64 * 1000
         };
         let progress = if duration_ms > 0 {
             (self.position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let active = current.is_some() && duration_ms > 0;
+        let active = has_track && duration_ms > 0;
         let moodbar_height = (cover * 0.18).clamp(34.0, 50.0);
         let waveform = self.waveform.image();
         let bar_track: Hsla = hsla(0., 0., 1., 0.16);
@@ -1244,7 +1009,7 @@ impl SuzApp {
                     .line_height(px(27.))
                     .font_weight(FontWeight::LIGHT)
                     .w_full()
-                    .text_color(if current.is_some() {
+                    .text_color(if has_track {
                         theme.text_bright
                     } else {
                         theme.text_secondary
@@ -1259,7 +1024,7 @@ impl SuzApp {
                     .text_size(px(14.5))
                     .line_height(px(20.))
                     .w_full()
-                    .text_color(if current.is_some() {
+                    .text_color(if has_track {
                         theme.text_secondary
                     } else {
                         theme.text_muted
@@ -1318,7 +1083,7 @@ impl SuzApp {
             .child(text_column)
     }
 
-    fn render_queue_header(&self, theme: &Theme) -> Div {
+    fn render_queue_header(&mut self, theme: &Theme) -> Div {
         let (tracks, seconds) = self.remaining_summary();
         let count = format!(
             "{} track{} · {} left",
@@ -1360,43 +1125,42 @@ impl SuzApp {
             )
     }
 
-    fn remaining_summary(&self) -> (usize, u32) {
-        if let Some(current) = self.current {
-            let mut tracks = 0usize;
-            let mut seconds = 0u32;
-            if let Some(album) = self.queue_album(current.queue_index) {
-                if let Some(track) = album.tracks.get(current.track_index) {
-                    let dur_ms = if self.duration_ms > 0 {
-                        self.duration_ms
-                    } else {
-                        track.duration as u64 * 1000
+    fn remaining_summary(&mut self) -> (usize, u32) {
+        // Only the current song's remaining time changes between queue edits
+        // and track transitions. Never walk the whole queue on a scroll frame.
+        let (tracks, seconds) = match self.queue_tail {
+            Some((at, count, seconds)) if at == self.current => (count, seconds),
+            _ => {
+                let mut tracks = 0;
+                let mut seconds = 0u32;
+                let start = self.current.map_or(0, |at| at.queue_index);
+                for ix in start..self.queue.len() {
+                    let Some(album) = self.queue_album(ix) else {
+                        continue;
                     };
-                    let rem_ms = dur_ms.saturating_sub(self.position_ms);
-                    seconds = seconds.saturating_add(((rem_ms + 999) / 1000) as u32);
+                    if let Some(at) = self.current.filter(|at| at.queue_index == ix) {
+                        for track in album.tracks.iter().skip(at.track_index + 1) {
+                            tracks += 1;
+                            seconds = seconds.saturating_add(track.duration);
+                        }
+                    } else {
+                        tracks += album.tracks.len();
+                        seconds = seconds.saturating_add(album.total_duration());
+                    }
                 }
-                for track in album.tracks.iter().skip(current.track_index + 1) {
-                    tracks += 1;
-                    seconds = seconds.saturating_add(track.duration);
-                }
+                self.queue_tail = Some((self.current, tracks, seconds));
+                (tracks, seconds)
             }
-            for queue_index in current.queue_index + 1..self.queue.len() {
-                if let Some(album) = self.queue_album(queue_index) {
-                    tracks += album.tracks.len();
-                    seconds = seconds.saturating_add(album.total_duration());
-                }
-            }
-            (tracks, seconds)
-        } else {
-            let mut tracks = 0usize;
-            let mut seconds = 0u32;
-            for queue_index in 0..self.queue.len() {
-                if let Some(album) = self.queue_album(queue_index) {
-                    tracks += album.tracks.len();
-                    seconds = seconds.saturating_add(album.total_duration());
-                }
-            }
-            (tracks, seconds)
-        }
+        };
+        let playing = self.current_track_ref().map_or(0, |(_, track, _, _)| {
+            let duration = if self.duration_ms > 0 {
+                self.duration_ms
+            } else {
+                track.duration as u64 * 1000
+            };
+            duration.saturating_sub(self.position_ms).div_ceil(1000) as u32
+        });
+        (tracks, seconds.saturating_add(playing))
     }
 
     fn drop_queue_item(
@@ -1451,22 +1215,11 @@ impl SuzApp {
                     return div().into_any_element();
                 };
                 let album_id = album.id;
-                let server_id = album.server_id;
-                let cover_id = album.cover_id.clone();
-                let album_remote = album.remote_id.clone();
-                let track_remote = album.tracks.first().map(|track| track.remote_id.clone());
                 let display_name = album.display_name();
                 let artist_name = album.artist.clone();
-                let image = self.artwork.update(cx, |store, cx| {
-                    store.get(
-                        server_id,
-                        cover_id.as_deref(),
-                        &album_remote,
-                        track_remote.as_deref(),
-                        requester,
-                        cx,
-                    )
-                });
+                let image = self
+                    .artwork
+                    .update(cx, |store, cx| store.tile(album, false, requester, cx));
                 let cover: AnyElement = match image {
                     Some(image) => img(image)
                         .size(px(39.))
@@ -1563,10 +1316,13 @@ impl SuzApp {
                 queue_index,
                 track_index,
             } => {
-                let Some(track) = self
-                    .queue_album(queue_index)
-                    .and_then(|album| album.tracks.get(track_index))
-                    .cloned()
+                let Some(item) = self.queue.get(queue_index) else {
+                    return div().into_any_element();
+                };
+                let Some(&album_idx) = self.by_id.get(&item.album_id) else {
+                    return div().into_any_element();
+                };
+                let Some(track) = item.album(&self.library[album_idx]).tracks.get(track_index)
                 else {
                     return div().into_any_element();
                 };
@@ -1575,10 +1331,9 @@ impl SuzApp {
                         queue_index,
                         track_index,
                     });
-                let number = track
-                    .track_number
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| (track_index + 1).to_string());
+                let text =
+                    self.queue_text
+                        .get(ix, track, track_index, None, current, &theme, window);
                 div()
                     .w_full()
                     .h(px(28.))
@@ -1610,7 +1365,7 @@ impl SuzApp {
                                 QueueDrag {
                                     index: queue_index,
                                     song: Some(track_index),
-                                    album_id: track.album_id,
+                                    album_id: item.album_id,
                                     title: track.title.clone(),
                                 },
                                 |drag, _, _, cx| cx.new(|_| drag.clone()),
@@ -1651,66 +1406,13 @@ impl SuzApp {
                                 )
                             })
                             .child(
-                                div()
-                                    .w(px(38.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .line_height(px(24.))
-                                            .text_color(if current {
-                                                theme.accent
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .child(number),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .ml(px(14.))
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(14.))
-                                    .line_height(px(24.))
-                                    .text_color(if current {
-                                        theme.accent
-                                    } else {
-                                        theme.text_track
-                                    })
-                                    .one_line()
-                                    .font_family(theme.family_for(&track.title))
-                                    .child(track.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .ml(px(10.))
-                                    .flex_none()
-                                    .max_w(px(140.))
-                                    .text_size(px(12.5))
-                                    .line_height(px(24.))
-                                    .text_color(theme.text_secondary)
-                                    .text_ellipsis()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .line_clamp(1)
-                                    .font_family(theme.family_for(&track.artist))
-                                    .child(track.artist.clone()),
-                            )
-                            .child(
-                                div()
-                                    .ml(px(12.))
-                                    .min_w(px(42.))
-                                    .flex_none()
-                                    .flex()
-                                    .justify_end()
-                                    .text_size(px(12.5))
-                                    .line_height(px(24.))
-                                    .text_color(theme.text_secondary)
-                                    .child(format_duration(track.duration)),
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, cx| {
+                                        text.paint(bounds, window, cx);
+                                    },
+                                )
+                                .size_full(),
                             ),
                     )
                     .into_any_element()

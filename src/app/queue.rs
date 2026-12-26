@@ -194,17 +194,11 @@ mod tests {
             duration: 6,
             tracks: (1..=3)
                 .map(|n| Track {
-                    id: n,
-                    server_id: 1,
-                    album_id: id,
                     remote_id: format!("{id}-{n}"),
                     title: String::new(),
-                    artist: String::new(),
-                    album: String::new(),
+                    artist: "".into(),
                     track_number: Some(n),
-                    disc_number: None,
                     duration: n as u32,
-                    cover_id: None,
                 })
                 .collect(),
         }

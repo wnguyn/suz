@@ -71,7 +71,9 @@ impl Glide {
 
 #[derive(Default)]
 pub struct LibraryScroll {
-    pub rows: Vec<f32>,
+    album_rows: Vec<usize>,
+    row_count: usize,
+    total_height: f32,
     pub albums: Vec<f32>,
     pub y: f32,
     target: f32,
@@ -86,6 +88,57 @@ pub struct LibraryScroll {
 }
 
 impl LibraryScroll {
+    // Index only album headers. Track offsets within an album are uniform.
+    pub fn layout(&mut self, track_counts: impl Iterator<Item = usize>) {
+        self.albums.clear();
+        self.album_rows.clear();
+        self.row_count = 0;
+        self.total_height = 0.;
+        for count in track_counts {
+            self.albums.push(self.total_height);
+            self.album_rows.push(self.row_count);
+            self.row_count += 1 + count;
+            self.total_height += ALBUM + TRACK * count as f32;
+        }
+    }
+
+    pub fn row(&self, ix: usize) -> Option<(usize, usize)> {
+        if ix >= self.row_count {
+            return None;
+        }
+        let album = self.album_rows.partition_point(|&start| start <= ix) - 1;
+        Some((album, ix - self.album_rows[album]))
+    }
+
+    // Return the first intersecting row, exclusive end, and first row's screen offset.
+    pub fn viewport(&self, height: f32) -> (usize, usize, f32) {
+        let locate = |y: f32| {
+            if y >= self.total_height {
+                return (self.row_count, self.total_height);
+            }
+            let album = self.albums.partition_point(|&top| top <= y) - 1;
+            let top = self.albums[album];
+            let header = self.album_rows[album];
+            if y < top + ALBUM {
+                return (header, top);
+            }
+            let track = ((y - top - ALBUM) / TRACK) as usize;
+            (header + 1 + track, top + ALBUM + TRACK * track as f32)
+        };
+        let bottom = self.y + height.max(0.);
+        let (first, top) = locate(self.y);
+        let (last, last_top) = locate(bottom);
+        let end = last + usize::from(last < self.row_count && last_top < bottom);
+        (first, end, top - self.y)
+    }
+
+    pub fn jump_bottom(&mut self) {
+        self.reset();
+        // The next frame clamps both positions to the current viewport.
+        self.y = self.total_height;
+        self.target = self.y;
+    }
+
     pub fn reveal(&mut self, index: usize) {
         if let Some(&y) = self.albums.get(index) {
             self.grid_driven = false;
@@ -105,12 +158,7 @@ impl LibraryScroll {
     }
 
     fn curve(&self, i: usize) -> AlbumCurve {
-        let boundary = |n| {
-            self.albums
-                .get(n)
-                .copied()
-                .unwrap_or(*self.rows.last().unwrap())
-        };
+        let boundary = |n| self.albums.get(n).copied().unwrap_or(self.total_height);
         let top = boundary(i);
         let bottom = boundary(i + 1);
         let height = bottom - top;
@@ -151,6 +199,16 @@ impl LibraryScroll {
             return 0.;
         }
         self.grid_max * (self.album_at(self.y) / self.span)
+    }
+
+    /// During a long fling, tiles passing through the viewport only need
+    /// their preview. Always request full detail as the glide settles.
+    pub fn passing_tiles(&self, tile: f32) -> bool {
+        self.y != self.target
+            && self.grid_max > 0.
+            && self.span > 0.
+            && (self.album_at(self.target) - self.album_at(self.y)).abs() * self.grid_max
+                > tile * self.span
     }
 
     fn y_at(&self, pos: f32) -> f32 {
@@ -218,7 +276,7 @@ impl LibraryScroll {
     }
 
     pub fn frame(&mut self, now: Instant, height: f32, grid_height: f32) -> bool {
-        self.max = (self.rows.last().copied().unwrap_or_default() - height + HEADER).max(0.);
+        self.max = (self.total_height - (height - HEADER).max(0.)).max(0.);
         self.grid_max = (grid_height - height).max(0.);
         self.span = if self.max > 0. {
             self.album_at(self.max)
@@ -268,12 +326,73 @@ impl LibraryScroll {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_layout_matches_expanded_rows() {
+        let mut s = LibraryScroll::default();
+        s.layout([2, 0, 1].into_iter());
+        let offsets = [0., 52., 74., 96., 148., 200., 222.];
+        for (ix, row) in [(0, 0), (0, 1), (0, 2), (1, 0), (2, 0), (2, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(s.row(ix), Some(row));
+        }
+        assert_eq!(s.row(6), None);
+        for half_pixel in 0..444 {
+            s.y = half_pixel as f32 / 2.;
+            for height in [1., TRACK, ALBUM, 500.] {
+                let first = offsets.partition_point(|&p| p <= s.y) - 1;
+                let end = offsets.partition_point(|&p| p < s.y + height).min(6);
+                assert_eq!(s.viewport(height), (first, end, offsets[first] - s.y));
+            }
+        }
+    }
+
+    #[test]
+    fn passing_tiles_end_with_a_full_detail_frame() {
+        let mut s = LibraryScroll::default();
+        s.layout([10; 100].into_iter());
+        let mut now = Instant::now();
+        s.frame(now, 400., 3200.);
+        assert!(!s.passing_tiles(128.));
+        assert!(s.input(600., true, now));
+        assert!(s.passing_tiles(128.));
+        for _ in 0..100 {
+            now += std::time::Duration::from_millis(16);
+            if !s.frame(now, 400., 3200.) {
+                break;
+            }
+        }
+        assert_eq!(s.direction(), std::cmp::Ordering::Equal);
+        assert!(!s.passing_tiles(128.));
+    }
+
+    #[test]
+    fn jumps_reach_both_edges_without_gliding() {
+        let mut s = LibraryScroll::default();
+        let now = Instant::now();
+        s.layout([2, 0, 100_000].into_iter());
+        s.frame(now, 400., 900.);
+        s.input(100., true, now);
+        s.jump_bottom();
+        assert!(!s.frame(now, 400., 900.));
+        assert_eq!(s.grid_y(), 500.);
+        assert_eq!(s.viewport(400. - HEADER).1, 100_005);
+        s.reset();
+        assert!(!s.frame(now, 400., 900.));
+        assert_eq!(s.grid_y(), 0.);
+        s.layout(std::iter::empty());
+        s.jump_bottom();
+        assert!(!s.frame(now, 400., 0.));
+        assert_eq!(s.viewport(400.), (0, 0, 0.));
+    }
     #[test]
     fn bursts_accelerate_but_never_carry_across_a_pause_or_reversal() {
         let mut s = LibraryScroll {
             albums: vec![0.],
             // Equal scrollable ranges so a grid pixel maps to one track pixel.
-            rows: vec![0., 50000. - HEADER],
+            total_height: 50000. - HEADER,
             ..Default::default()
         };
         let now = Instant::now();
@@ -305,7 +424,7 @@ mod tests {
     fn a_single_three_line_wheel_event_keeps_its_original_distance() {
         let mut s = LibraryScroll {
             albums: vec![0.],
-            rows: vec![0., 10000.],
+            total_height: 10000.,
             ..Default::default()
         };
         let now = Instant::now();
@@ -324,7 +443,7 @@ mod tests {
         s.wheel(120., true);
         assert_eq!(s.grid_y(), 0.);
         s.albums = vec![0.];
-        s.rows = vec![0., 800.];
+        s.total_height = 800.;
         s.frame(now, 400., 160.);
         s.wheel(120., true);
         assert!(s.frame(now, 400., 160.));
@@ -338,7 +457,7 @@ mod tests {
     fn reversing_does_not_wait_for_pending_motion() {
         let mut s = LibraryScroll {
             albums: vec![0.],
-            rows: vec![0., 1800.],
+            total_height: 1800.,
             ..Default::default()
         };
         let now = Instant::now();
@@ -357,7 +476,7 @@ mod tests {
     fn linked_mapping_is_reversible_and_smooth_across_album_boundaries() {
         let s = LibraryScroll {
             albums: vec![0., 100., 1200.],
-            rows: vec![0., 100., 1200., 1300.],
+            total_height: 1300.,
             ..Default::default()
         };
         let mut last = -1.;
@@ -379,7 +498,7 @@ mod tests {
         for grid in [false, true] {
             let mut s = LibraryScroll {
                 albums: vec![0., 100., 800., 950.],
-                rows: vec![0., 100., 800., 950., 1800.],
+                total_height: 1800.,
                 ..Default::default()
             };
             s.frame(now, 400., 1000.);
@@ -409,7 +528,7 @@ mod tests {
         let now = Instant::now();
         let mut s = LibraryScroll {
             albums: vec![0.],
-            rows: vec![0., 5_000_000.],
+            total_height: 5_000_000.,
             y: 4_000_000.,
             target: 4_000_004.,
             ..Default::default()
@@ -427,7 +546,7 @@ mod tests {
         let sample = |frames: u32| {
             let mut s = LibraryScroll {
                 albums: vec![0.],
-                rows: vec![0., 1800.],
+                total_height: 1800.,
                 ..Default::default()
             };
             s.frame(now, 400., 160.);
@@ -449,7 +568,7 @@ mod tests {
     fn linked_scroll_round_trip() {
         let mut s = LibraryScroll {
             albums: vec![0., 100., 500.],
-            rows: vec![0., 100., 500., 700.],
+            total_height: 700.,
             ..Default::default()
         };
         let now = Instant::now();
