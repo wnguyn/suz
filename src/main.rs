@@ -24,6 +24,21 @@ use crate::assets::Assets;
 use crate::db::Db;
 use crate::theme::Theme;
 
+// Direct launches (including cargo run) lack the app bundle's Finder icon.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let mtm = MainThreadMarker::new().expect("GPUI runs on the main thread");
+    let data = NSData::with_bytes(include_bytes!("../assets/azumanga_music_icon.png"));
+    if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) {
+        // SAFETY: The application receives a non-null image on the main thread.
+        unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&icon)) };
+    }
+}
+
 fn ui_font_family(available: &[String]) -> SharedString {
     const PREFERRED: &[&str] = &[
         "Segoe UI",
@@ -105,6 +120,10 @@ fn main() -> anyhow::Result<()> {
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
+            #[cfg(target_os = "macos")]
+            if option_env!("SUZ_PACKAGED").is_none() {
+                set_dock_icon();
+            }
             let bundled_fonts: Vec<Cow<'static, [u8]>> = vec![
                 Cow::Borrowed(include_bytes!("../assets/fonts/Selawik-Light.ttf").as_slice()),
                 Cow::Borrowed(include_bytes!("../assets/fonts/Selawik-Regular.ttf").as_slice()),

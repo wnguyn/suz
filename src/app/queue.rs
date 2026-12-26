@@ -86,7 +86,6 @@ impl SuzApp {
         self.refresh_queue_in_place(cx);
         self.save_queue();
         self.save_playback_state(cx);
-        self.prefetch_upcoming_moodbars(false, cx);
         cx.notify();
     }
 

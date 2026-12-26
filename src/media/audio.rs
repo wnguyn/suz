@@ -1,9 +1,9 @@
 //! Audio playback: rodio owns the output device, a background thread owns
 //! rodio, and the UI talks to it over a channel.
 //!
-//! Audio is downloaded as bytes by Tokio and handed to the rodio thread,
-//! decoded with Symphonia (through rodio's `Decoder`) and played through a
-//! `rodio::Player`. If no output device can be opened the thread falls back to
+//! Tokio supplies complete tracks or a progressive Opus source. The same
+//! rodio player consumes prepared successors without a UI round trip.
+//! If no output device can be opened the thread falls back to
 //! a real-time silent clock so the rest of the player (queue, seek bar,
 //! auto-advance) keeps working on headless machines.
 
@@ -110,16 +110,31 @@ impl SharedPlayback {
 #[derive(Clone, Debug)]
 pub enum AudioEvent {
     Started { token: u64 },
+    Transition { token: u64, generation: u64 },
     Ended { token: u64 },
     Error { token: u64, message: String },
 }
 
 enum Command {
     Play {
+        stream: Option<crate::decoder::Stream>,
         token: u64,
         bytes: bytes::Bytes,
         start_ms: u64,
         duration_ms: u64,
+    },
+    Complete {
+        token: u64,
+        bytes: bytes::Bytes,
+    },
+    Prepare {
+        token: u64,
+        generation: u64,
+        bytes: bytes::Bytes,
+        duration_ms: u64,
+    },
+    ClearNext {
+        token: u64,
     },
     Pause,
     Resume,
@@ -130,12 +145,48 @@ enum Command {
     SetVolume(f32),
 }
 
+// A one-item, non-keeping queue gives us a removable source. Rodio pulls
+// the next sample itself at EOF, even while the UI and audio worker sleep.
+// Clearing a pending queue frees the decoder and yields zero samples.
+struct Prepared {
+    generation: u64,
+    duration_ms: u64,
+    bytes: bytes::Bytes,
+    input: Arc<rodio::queue::SourcesQueueInput>,
+}
+
+impl Prepared {
+    fn append(
+        player: &Player,
+        generation: u64,
+        duration_ms: u64,
+        bytes: bytes::Bytes,
+    ) -> anyhow::Result<Self> {
+        let decoder = crate::decoder::open(bytes.clone())?;
+        let duration_ms = if duration_ms == 0 {
+            decoder.total_duration().map_or(0, |d| d.as_millis() as u64)
+        } else {
+            duration_ms
+        };
+        let (input, source) = rodio::queue::queue(false);
+        input.append(decoder);
+        player.append(source);
+        Ok(Self {
+            generation,
+            duration_ms,
+            bytes,
+            input,
+        })
+    }
+}
+
 enum Mode {
     Idle,
     Device {
         token: u64,
         duration_ms: u64,
         player: Player,
+        next: Option<Prepared>,
         bytes: bytes::Bytes,
     },
     Silent {
@@ -208,11 +259,39 @@ impl AudioEngine {
 
     pub fn play_bytes(&self, token: u64, bytes: bytes::Bytes, start_ms: u64, duration_ms: u64) {
         let _ = self.tx.send(Command::Play {
+            stream: None,
             token,
             bytes,
             start_ms,
             duration_ms,
         });
+    }
+
+    pub fn play_stream(&self, token: u64, stream: crate::decoder::Stream, duration_ms: u64) {
+        let _ = self.tx.send(Command::Play {
+            token,
+            stream: Some(stream),
+            bytes: bytes::Bytes::new(),
+            start_ms: 0,
+            duration_ms,
+        });
+    }
+
+    pub fn complete(&self, token: u64, bytes: bytes::Bytes) {
+        let _ = self.tx.send(Command::Complete { token, bytes });
+    }
+
+    pub fn prepare(&self, token: u64, generation: u64, bytes: bytes::Bytes, duration_ms: u64) {
+        let _ = self.tx.send(Command::Prepare {
+            token,
+            generation,
+            bytes,
+            duration_ms,
+        });
+    }
+
+    pub fn clear_next(&self, token: u64) {
+        let _ = self.tx.send(Command::ClearNext { token });
     }
 
     pub fn pause(&self) {
@@ -300,7 +379,19 @@ fn audio_thread(
                 }
             }
             match command {
+                Command::Complete { token, bytes } => {
+                    if let Mode::Device {
+                        token: current,
+                        bytes: retained,
+                        ..
+                    } = &mut mode
+                        && token == *current
+                    {
+                        *retained = bytes;
+                    }
+                }
                 Command::Play {
+                    stream,
                     token,
                     bytes,
                     start_ms,
@@ -324,7 +415,11 @@ fn audio_thread(
                         };
                         let _ = events.send(AudioEvent::Started { token });
                     } else {
-                        let decoder = match crate::decoder::open(bytes.clone()) {
+                        let source = match stream {
+                            Some(stream) => Ok(Box::new(stream) as Box<dyn rodio::Source + Send>),
+                            None => crate::decoder::open(bytes.clone()),
+                        };
+                        let decoder = match source {
                             Ok(decoder) => decoder,
                             Err(error) => {
                                 let message = format!("could not decode audio: {error}");
@@ -358,11 +453,45 @@ fn audio_thread(
                             token,
                             duration_ms,
                             player,
+                            next: None,
                             bytes,
                         };
                         shared.set_state(PlaybackState::Playing);
                         shared.set_position_ms(start_ms);
                         let _ = events.send(AudioEvent::Started { token });
+                    }
+                }
+                Command::Prepare {
+                    token,
+                    generation,
+                    bytes,
+                    duration_ms,
+                } => {
+                    if let Mode::Device {
+                        token: active,
+                        player,
+                        next,
+                        ..
+                    } = &mut mode
+                        && *active == token
+                        && next.is_none()
+                        && !player.empty()
+                    {
+                        // On failure leave the normal end-of-track path intact.
+                        *next = Prepared::append(player, generation, duration_ms, bytes).ok();
+                    }
+                }
+                Command::ClearNext { token } => {
+                    if let Mode::Device {
+                        token: active,
+                        next,
+                        ..
+                    } = &mut mode
+                        && *active == token
+                        && let Some(prepared) = next
+                        && prepared.input.clear() != 0
+                    {
+                        *next = None;
                     }
                 }
                 Command::Pause => match &mut mode {
@@ -414,6 +543,7 @@ fn audio_thread(
                         player,
                         duration_ms,
                         bytes,
+                        next,
                         ..
                     } => {
                         let target = position_ms.min(*duration_ms);
@@ -441,6 +571,15 @@ fn audio_thread(
                                 }
                                 if was_paused {
                                     fresh.pause();
+                                }
+                                if let Some(item) = next.take() {
+                                    *next = Prepared::append(
+                                        &fresh,
+                                        item.generation,
+                                        item.duration_ms,
+                                        item.bytes,
+                                    )
+                                    .ok();
                                 }
                                 *player = fresh;
                             }
@@ -482,9 +621,28 @@ fn audio_thread(
                 token,
                 duration_ms,
                 player,
-                ..
+                next,
+                bytes,
             } => {
-                if player.empty() {
+                // Each Player source owns a fresh position tracker. An old
+                // cancelled source is empty and drains before the live one.
+                let remaining = player.len();
+                if remaining <= 1
+                    && let Some(item) = next.take()
+                {
+                    let previous = *token;
+                    *token += 1;
+                    *duration_ms = item.duration_ms;
+                    *bytes = item.bytes;
+                    shared.set_token(*token);
+                    shared.set_duration_ms(*duration_ms);
+                    shared.set_position_ms(0);
+                    let _ = events.send(AudioEvent::Transition {
+                        token: previous,
+                        generation: item.generation,
+                    });
+                }
+                if remaining == 0 {
                     ended = Some((*token, *duration_ms));
                 } else if shared.state() == PlaybackState::Playing {
                     let pos = player.get_pos().as_millis() as u64;
@@ -549,6 +707,34 @@ pub fn tone_wav(frequency_hz: f32, duration_ms: u32, sample_rate: u32) -> Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_tracks_join_at_the_exact_sample_and_can_be_replaced() {
+        let first = bytes::Bytes::from_static(include_bytes!("../../dev/fixtures/test-tone.opus"));
+        let second = bytes::Bytes::from(tone_wav(330., 250, 48000));
+        for replace in [false, true] {
+            let (player, mut output) = Player::new();
+            player.append(crate::decoder::open(first.clone()).unwrap());
+            if replace {
+                let removed = Prepared::append(&player, 1, 250, second.clone()).unwrap();
+                assert_eq!(removed.input.clear(), 1);
+            }
+            let next = if replace {
+                first.clone()
+            } else {
+                second.clone()
+            };
+            let _next = Prepared::append(&player, 2, 250, next.clone()).unwrap();
+            for data in [first.clone(), next] {
+                let expected: Vec<_> = crate::decoder::open(data).unwrap().collect();
+                let actual: Vec<_> = output.by_ref().take(expected.len()).collect();
+                assert_eq!(actual.len(), expected.len());
+                assert!(actual == expected, "gap, overlap or unexpected track");
+            }
+            output.next();
+            assert!(player.empty());
+        }
+    }
 
     #[test]
     fn silent_clock_reaches_end_and_reports_events() {

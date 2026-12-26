@@ -32,13 +32,15 @@ in rustPlatform.buildRustPackage {
     install -Dm644 ${desktop}/share/applications/dev.suz.player.desktop "$out/share/applications/dev.suz.player.desktop"
   '' + lib.optionalString isDarwin ''
     app="$out/Applications/Suz.app/Contents"
-    mkdir -p "$app/MacOS"
+    mkdir -p "$app/MacOS" "$app/Resources"
+    install -m644 assets/Suz.icns "$app/Resources/Suz.icns"
     mv "$out/bin/suz" "$app/MacOS/suz"
     ln -s "$app/MacOS/suz" "$out/bin/suz"
     cat > "$app/Info.plist" <<EOF
     <?xml version="1.0" encoding="UTF-8"?>
     <plist version="1.0"><dict>
       <key>CFBundleExecutable</key><string>suz</string>
+      <key>CFBundleIconFile</key><string>Suz.icns</string>
       <key>CFBundleIdentifier</key><string>dev.suz.player</string>
       <key>CFBundleName</key><string>Suz</string>
       <key>CFBundlePackageType</key><string>APPL</string>

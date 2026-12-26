@@ -1,6 +1,6 @@
 //! Application state, playback/queue orchestration and command execution.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -17,6 +17,8 @@ use crate::artwork::{ArtworkStore, SharedClient};
 use crate::audio::{AudioEngine, AudioEvent, PlaybackState};
 mod background;
 pub(crate) mod commands;
+mod network;
+mod playback;
 mod queue;
 use crate::db::Db;
 use crate::model::{Album, Server, Track};
@@ -252,9 +254,11 @@ pub struct SuzApp {
     pub moodbar_is_analysis: bool,
     pub wallpaper: Option<std::sync::Arc<gpui::RenderImage>>,
     wallpaper_task: Option<Task<()>>,
-    moodbar_inflight: HashSet<String>,
-    moodbar_prefetch_limit: Arc<tokio::sync::Semaphore>,
-    moodbar_generation: Arc<AtomicU64>,
+    current_audio: Option<playback::CurrentAudio>,
+    preload: Option<playback::Preload>,
+    loading: Option<Task<()>>,
+    streaming: bool,
+    preload_generation: u64,
     analysis_token: Arc<AtomicU64>,
 }
 
@@ -344,9 +348,11 @@ impl SuzApp {
                 1920,
             )
             .ok(),
-            moodbar_inflight: HashSet::new(),
-            moodbar_prefetch_limit: Arc::new(tokio::sync::Semaphore::new(1)),
-            moodbar_generation: Arc::new(AtomicU64::new(0)),
+            current_audio: None,
+            preload: None,
+            loading: None,
+            streaming: false,
+            preload_generation: 0,
             analysis_token: Arc::new(AtomicU64::new(0)),
         };
         app.load_from_db(cx);
@@ -478,7 +484,10 @@ impl SuzApp {
         self.play_token += 1;
         self.analysis_token
             .store(self.play_token, Ordering::Release);
-        self.moodbar_generation.fetch_add(1, Ordering::SeqCst);
+        self.loading = None;
+        self.streaming = false;
+        self.preload = None;
+        self.current_audio = None;
         self.audio.stop();
         self.sync = None;
 
@@ -571,9 +580,6 @@ impl SuzApp {
             .and_then(|idx| self.library.get(*idx))
             .map(|album| album.id);
         self.audio.set_volume(self.volume);
-        if self.current.is_some() {
-            self.prefetch_upcoming_moodbars(true, cx);
-        }
         cx.notify();
     }
 
@@ -646,7 +652,7 @@ impl SuzApp {
         self.rebuild_visible();
     }
 
-    fn rebuild_queue_rows(&mut self, _cx: &mut Context<Self>) {
+    fn rebuild_queue_rows(&mut self, cx: &mut Context<Self>) {
         self.queue_rows.clear();
         self.queue_text = Default::default();
         self.queue_tail = None;
@@ -668,6 +674,7 @@ impl SuzApp {
             }
         }
         self.queue_list_state.reset(self.queue_rows.len());
+        self.prepare_next(cx);
     }
 
     pub fn album_by_id(&self, album_id: i64) -> Option<&Album> {
@@ -722,208 +729,6 @@ impl SuzApp {
         self.moodbar_cells = Default::default();
         self.moodbar_is_analysis = false;
         false
-    }
-
-    fn upcoming_moodbar_tracks(
-        &self,
-        include_current: bool,
-        limit: usize,
-    ) -> Vec<(i64, String, u64)> {
-        let Some(current) = self.current else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        'outer: for queue_index in current.queue_index..self.queue.len() {
-            let Some(album) = self.queue_album(queue_index) else {
-                continue;
-            };
-            let start_track = if queue_index == current.queue_index {
-                current.track_index
-            } else {
-                0
-            };
-            if queue_index == current.queue_index && !include_current {
-                // skip the current track itself, which is fetched for playback
-            }
-            for (index, track) in album.tracks.iter().enumerate().skip(start_track) {
-                if queue_index == current.queue_index
-                    && index == current.track_index
-                    && !include_current
-                {
-                    continue;
-                }
-                out.push((
-                    album.server_id,
-                    track.remote_id.clone(),
-                    track.duration as u64 * 1000,
-                ));
-                if out.len() >= limit {
-                    break 'outer;
-                }
-            }
-        }
-        out
-    }
-
-    /// Preload moodbar analysis for the current and upcoming tracks in the
-    /// background, storing it in SQLite so playback can show cached data
-    /// immediately instead of a generated placeholder.
-    fn prefetch_upcoming_moodbars(&mut self, include_current: bool, cx: &mut Context<Self>) {
-        // Data saver downloads only tracks the user actually plays.
-        if self.transcode {
-            return;
-        }
-        let Some(client) = self.client.lock().ok().and_then(|slot| slot.clone()) else {
-            return;
-        };
-        let tracks = self.upcoming_moodbar_tracks(include_current, 2);
-        if tracks.is_empty() {
-            return;
-        }
-        let mut batch = Vec::new();
-        for (server_id, remote_id, duration_ms) in tracks {
-            let key = format!("{server_id}:{remote_id}");
-            if self.moodbar_inflight.contains(&key) {
-                continue;
-            }
-            self.moodbar_inflight.insert(key.clone());
-            batch.push((key, server_id, remote_id, duration_ms));
-        }
-        if batch.is_empty() {
-            return;
-        }
-        let generation = self.moodbar_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let generation_counter = self.moodbar_generation.clone();
-        let limit = self.moodbar_prefetch_limit.clone();
-        let db = self.db.clone();
-        let tokio = self.tokio.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let mut pending_keys: Vec<String> = batch.iter().map(|(key, ..)| key.clone()).collect();
-            for (key, server_id, remote_id, duration_ms) in batch {
-                if generation_counter.load(Ordering::SeqCst) != generation {
-                    break;
-                }
-                // Serialize downloads/analysis so audio buffers never pile up.
-                let permit = match limit.clone().acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                };
-                if generation_counter.load(Ordering::SeqCst) != generation {
-                    drop(permit);
-                    break;
-                }
-
-                let (audio_cached, moodbar_cached) = {
-                    let db_check = db.clone();
-                    let id = remote_id.clone();
-                    tokio
-                        .spawn_blocking(move || {
-                            (
-                                db_check.has_cached_audio(server_id, &id).unwrap_or(false),
-                                db_check
-                                    .load_moodbar(server_id, &id)
-                                    .ok()
-                                    .flatten()
-                                    .is_some(),
-                            )
-                        })
-                        .await
-                        .unwrap_or((true, true))
-                };
-
-                let mut bytes: Option<bytes::Bytes> = None;
-                if !audio_cached {
-                    let fetch_client = client.clone();
-                    let fetch_id = remote_id.clone();
-                    let (tx, rx) = oneshot::channel();
-                    let active = generation_counter.clone();
-                    tokio.spawn(async move {
-                        let result = fetch_client
-                            .fetch_stream_until(&fetch_id, || {
-                                active.load(Ordering::Acquire) != generation
-                            })
-                            .await;
-                        let _ = tx.send(result);
-                    });
-                    if let Ok(Ok(fetched)) = rx.await {
-                        let data = fetched;
-                        let db_save = db.clone();
-                        let id = remote_id.clone();
-                        let save_data = data.clone();
-                        let _ = tokio
-                            .spawn_blocking(move || {
-                                db_save.save_cached_audio(server_id, &id, &save_data)
-                            })
-                            .await;
-                        bytes = Some(data);
-                    }
-                } else if !moodbar_cached {
-                    let db_load = db.clone();
-                    let id = remote_id.clone();
-                    let active = generation_counter.clone();
-                    let loaded = tokio
-                        .spawn_blocking(move || {
-                            db_load
-                                .load_cached_audio_until(server_id, &id, || {
-                                    active.load(Ordering::Acquire) != generation
-                                })
-                                .ok()
-                                .flatten()
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                    bytes = loaded.map(|data| data.into());
-                }
-
-                if let Some(data) = bytes {
-                    if !moodbar_cached {
-                        let cells = waveform_job(
-                            &tokio,
-                            db.clone(),
-                            server_id,
-                            remote_id.clone(),
-                            data,
-                            duration_ms,
-                            generation_counter.clone(),
-                            generation,
-                        )
-                        .await;
-                        drop(permit);
-                        let check_key = key.clone();
-                        let active_id = remote_id.clone();
-                        pending_keys.retain(|k| k != &check_key);
-                        let _ = this.update(cx, |app, cx| {
-                            app.moodbar_inflight.remove(&check_key);
-                            if !cells.is_empty()
-                                && app.moodbar_track.as_deref() == Some(active_id.as_str())
-                                && !app.moodbar_is_analysis
-                            {
-                                app.moodbar_cells = cells.into();
-                                app.moodbar_is_analysis = true;
-                                cx.notify();
-                            }
-                        });
-                        continue;
-                    }
-                }
-
-                drop(permit);
-                let check_key = key.clone();
-                pending_keys.retain(|k| k != &check_key);
-                let _ = this.update(cx, |app, _| {
-                    app.moodbar_inflight.remove(&check_key);
-                });
-            }
-            if !pending_keys.is_empty() {
-                let _ = this.update(cx, |app, _| {
-                    for key in pending_keys {
-                        app.moodbar_inflight.remove(&key);
-                    }
-                });
-            }
-        });
-        task.detach();
     }
 
     pub fn is_current_track(&self, album_id: i64, track_index: usize) -> bool {
@@ -1049,6 +854,12 @@ impl SuzApp {
                         }
                     }
                 }
+                Ok(AudioEvent::Transition { token, generation }) => {
+                    if token == self.play_token {
+                        self.transition(generation, cx);
+                        changed = true;
+                    }
+                }
                 Ok(AudioEvent::Ended { token }) => {
                     if token == self.play_token {
                         self.advance_after_end(cx);
@@ -1058,6 +869,8 @@ impl SuzApp {
                 Ok(AudioEvent::Error { token, message }) => {
                     if token == self.play_token {
                         self.status = PlaybackState::Error;
+                        self.preload = None;
+                        self.current_audio = None;
                         self.audio.fail(token, message.clone());
                         self.toast_error(format!("Playback error: {message}"), cx);
                         changed = true;
@@ -1074,7 +887,10 @@ impl SuzApp {
                 || !matches!(self.status, PlaybackState::Playing | PlaybackState::Paused)
             {
                 self.pending_seek = None;
-            } else if !self.dragging_seek && since.elapsed() >= Duration::from_millis(90) {
+            } else if !self.streaming
+                && !self.dragging_seek
+                && since.elapsed() >= Duration::from_millis(90)
+            {
                 self.pending_seek = None;
                 self.audio.seek(target);
                 self.save_playback_state(cx);
@@ -1145,10 +961,10 @@ impl SuzApp {
             queue_index: 0,
             track_index: start,
         });
-        self.rebuild_queue_rows(cx);
-        self.save_queue();
         self.follow_album(album_id);
         self.start_current_track(0, cx);
+        self.rebuild_queue_rows(cx);
+        self.save_queue();
     }
 
     pub fn play_queue_entry(
@@ -1184,7 +1000,6 @@ impl SuzApp {
         self.save_queue();
         self.save_playback_state(cx);
         self.toast_info(format!("Queued {name}"), cx);
-        self.prefetch_upcoming_moodbars(true, cx);
         cx.notify();
     }
 
@@ -1201,7 +1016,6 @@ impl SuzApp {
         self.rebuild_queue_rows(cx);
         self.save_queue();
         self.toast_info(format!("Playing next: {}", album.display_name()), cx);
-        self.prefetch_upcoming_moodbars(true, cx);
         cx.notify();
     }
 
@@ -1280,9 +1094,7 @@ impl SuzApp {
     pub fn queue_clear(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
         self.current = None;
-        self.audio.stop();
-        self.status = PlaybackState::Stopped;
-        self.position_ms = 0;
+        self.stop_playback(cx);
         self.duration_ms = 0;
         self.rebuild_queue_rows(cx);
         self.save_queue();
@@ -1303,203 +1115,6 @@ impl SuzApp {
         }
         self.rebuild_queue_rows(cx);
         self.save_queue();
-    }
-
-    fn start_current_track(&mut self, start_ms: u64, cx: &mut Context<Self>) {
-        let Some(current) = self.current else {
-            return;
-        };
-        let Some((server_id, track)) = self.queue_album(current.queue_index).and_then(|album| {
-            album
-                .tracks
-                .get(current.track_index)
-                .cloned()
-                .map(|track| (album.server_id, track))
-        }) else {
-            self.toast_error("The current track is missing", cx);
-            self.status = PlaybackState::Stopped;
-            cx.notify();
-            return;
-        };
-        let Some(client) = self.client.lock().ok().and_then(|slot| slot.clone()) else {
-            self.status = PlaybackState::Error;
-            self.toast_error("Not connected to a server. Use :connect <url>", cx);
-            cx.notify();
-            return;
-        };
-
-        self.stream_label = None;
-        self.play_token += 1;
-        let token = self.play_token;
-        self.analysis_token.store(token, Ordering::Release);
-        let analysis_token = self.analysis_token.clone();
-        // Stop the previous track immediately; the new one starts as soon as
-        // its cached/streamed bytes are ready.
-        self.audio.stop();
-        let duration_ms = track.duration as u64 * 1000;
-        let has_cached_moodbar = self.moodbar_is_analysis
-            && self.moodbar_track.as_deref() == Some(track.remote_id.as_str());
-        if !has_cached_moodbar {
-            self.moodbar_track = Some(track.remote_id.clone());
-            self.moodbar_cells = Default::default();
-            self.moodbar_is_analysis = false;
-        }
-        let current_moodbar_key = format!("{server_id}:{}", track.remote_id);
-        if !has_cached_moodbar {
-            self.moodbar_inflight.insert(current_moodbar_key.clone());
-        }
-        self.status = PlaybackState::Loading;
-        self.position_ms = start_ms.min(duration_ms.max(start_ms));
-        self.duration_ms = duration_ms;
-        self.audio.mark_loading(token, duration_ms, start_ms);
-        self.save_playback_state(cx);
-        // Give the current track priority over speculative network requests.
-        self.moodbar_generation.fetch_add(1, Ordering::SeqCst);
-        cx.notify();
-
-        let remote_id = track.remote_id.clone();
-        let tokio = self.tokio.clone();
-        let db = self.db.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let cached = {
-                let db_check = db.clone();
-                let id = client.audio_key(&remote_id);
-                let active = analysis_token.clone();
-                tokio
-                    .spawn_blocking(move || {
-                        db_check
-                            .load_cached_audio_until(server_id, &id, || {
-                                active.load(Ordering::Acquire) != token
-                            })
-                            .ok()
-                            .flatten()
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-            };
-            let result: anyhow::Result<bytes::Bytes> = match cached {
-                _ if analysis_token.load(Ordering::Acquire) != token => {
-                    Err(anyhow::anyhow!("playback superseded"))
-                }
-                Some(bytes) => Ok(bytes.into()),
-                None => {
-                    let (tx, rx) = oneshot::channel();
-                    let fetch_id = remote_id.clone();
-                    let fetch_client = client.clone();
-                    let active = analysis_token.clone();
-                    tokio.spawn(async move {
-                        let result = fetch_client
-                            .fetch_stream_until(&fetch_id, || {
-                                active.load(Ordering::Acquire) != token
-                            })
-                            .await;
-                        let _ = tx.send(result);
-                    });
-                    match rx.await {
-                        Ok(Ok(bytes)) => {
-                            let db_save = db.clone();
-                            let id = client.audio_key(&remote_id);
-                            let data = bytes.clone();
-                            tokio.spawn_blocking(move || {
-                                if let Err(error) = db_save.save_cached_audio(server_id, &id, &data)
-                                {
-                                    log::warn!("could not cache audio: {error}");
-                                }
-                            });
-                            Ok(bytes)
-                        }
-                        Ok(Err(error)) => Err(error),
-                        Err(_) => Err(anyhow::anyhow!("stream request was cancelled")),
-                    }
-                }
-            };
-            match result {
-                Ok(bytes) => {
-                    let analysis_bytes = if has_cached_moodbar {
-                        None
-                    } else {
-                        Some(bytes.clone())
-                    };
-                    let mut accepted = false;
-                    let key_for_update = current_moodbar_key.clone();
-                    let _ = this.update(cx, |app, cx| {
-                        if app.play_token == token {
-                            // Bits per millisecond are decimal kbps. Use the actual
-                            // stream size, including when the server ignores Opus.
-                            app.stream_label =
-                                Some(if client.transcode && crate::decoder::is_opus(&bytes) {
-                                    "Data Saver".into()
-                                } else if duration_ms > 0 {
-                                    format!(
-                                        "{} kbps",
-                                        (bytes.len() as u64 * 8 + duration_ms / 2) / duration_ms
-                                    )
-                                } else {
-                                    "— kbps".into()
-                                });
-                            app.audio.play_bytes(token, bytes, start_ms, duration_ms);
-                            app.prefetch_upcoming_moodbars(false, cx);
-                            accepted = true;
-                            cx.notify();
-                        } else {
-                            app.moodbar_inflight.remove(&key_for_update);
-                        }
-                    });
-                    if accepted {
-                        if let Some(bytes) = analysis_bytes {
-                            let cells = waveform_job(
-                                &tokio,
-                                db.clone(),
-                                server_id,
-                                remote_id.clone(),
-                                bytes,
-                                duration_ms,
-                                analysis_token,
-                                token,
-                            )
-                            .await;
-                            let check_id = remote_id.clone();
-                            let key_done = current_moodbar_key.clone();
-                            let _ = this.update(cx, |app, cx| {
-                                app.moodbar_inflight.remove(&key_done);
-                                if app.play_token == token
-                                    && app.moodbar_track.as_deref() == Some(check_id.as_str())
-                                {
-                                    app.moodbar_is_analysis = !cells.is_empty();
-                                    app.moodbar_cells = cells.into();
-                                    cx.notify();
-                                }
-                            });
-                        } else {
-                            let key_done = current_moodbar_key.clone();
-                            let _ = this.update(cx, |app, _| {
-                                app.moodbar_inflight.remove(&key_done);
-                            });
-                        }
-                    } else {
-                        let key_done = current_moodbar_key.clone();
-                        let _ = this.update(cx, |app, _| {
-                            app.moodbar_inflight.remove(&key_done);
-                        });
-                    }
-                }
-                Err(error) => {
-                    let key_done = current_moodbar_key.clone();
-                    let _ = this.update(cx, |app, cx| {
-                        app.moodbar_inflight.remove(&key_done);
-                        if app.play_token != token {
-                            return;
-                        }
-                        app.status = PlaybackState::Error;
-                        app.audio.fail(token, error.to_string());
-                        app.toast_error(format!("Could not stream track: {error}"), cx);
-                        cx.notify();
-                    });
-                }
-            }
-        });
-        task.detach();
     }
 
     pub fn toggle_playback(&mut self, cx: &mut Context<Self>) {
@@ -1577,56 +1192,12 @@ impl SuzApp {
             .store(self.play_token, Ordering::Release);
         self.pending_seek = None;
         self.stream_label = None;
+        self.loading = None;
+        self.streaming = false;
+        self.preload = None;
+        self.current_audio = None;
         self.audio.stop();
         self.status = PlaybackState::Stopped;
-        self.position_ms = 0;
-        self.save_playback_state(cx);
-        cx.notify();
-    }
-
-    fn advance_after_end(&mut self, cx: &mut Context<Self>) {
-        let Some(current) = self.current else {
-            self.status = PlaybackState::Stopped;
-            self.position_ms = 0;
-            return;
-        };
-        if self.repeat == RepeatMode::One {
-            self.start_current_track(0, cx);
-            return;
-        }
-        let track_count = self
-            .queue_album(current.queue_index)
-            .map(|album| album.tracks.len())
-            .unwrap_or(0);
-        if current.track_index + 1 < track_count {
-            self.current = Some(Current {
-                queue_index: current.queue_index,
-                track_index: current.track_index + 1,
-            });
-            self.follow_current_album();
-            self.start_current_track(0, cx);
-            return;
-        }
-        if current.queue_index + 1 < self.queue.len() {
-            self.current = Some(Current {
-                queue_index: current.queue_index + 1,
-                track_index: 0,
-            });
-            self.follow_current_album();
-            self.start_current_track(0, cx);
-            return;
-        }
-        if self.repeat == RepeatMode::All && !self.queue.is_empty() {
-            self.current = Some(Current {
-                queue_index: 0,
-                track_index: 0,
-            });
-            self.follow_current_album();
-            self.start_current_track(0, cx);
-            return;
-        }
-        self.status = PlaybackState::Stopped;
-        self.audio.stop();
         self.position_ms = 0;
         self.save_playback_state(cx);
         cx.notify();
@@ -1723,7 +1294,11 @@ impl SuzApp {
             target_ms
         };
         if matches!(self.status, PlaybackState::Playing | PlaybackState::Paused) {
-            self.audio.seek(target);
+            if self.streaming {
+                self.pending_seek = Some((self.play_token, target, Instant::now()));
+            } else {
+                self.audio.seek(target);
+            }
         }
         self.position_ms = target;
         self.save_playback_state(cx);
@@ -1765,6 +1340,7 @@ impl SuzApp {
 
     pub fn set_repeat(&mut self, mode: RepeatMode, cx: &mut Context<Self>) {
         self.repeat = mode;
+        self.prepare_next(cx);
         self.persistence
             .settings([("repeat", Some(self.repeat.as_setting().into()))]);
         let label = match mode {
@@ -1782,6 +1358,7 @@ impl SuzApp {
             RepeatMode::One => RepeatMode::Off,
         };
         self.repeat = next;
+        self.prepare_next(cx);
         self.persistence
             .settings([("repeat", Some(self.repeat.as_setting().into()))]);
         cx.notify();
@@ -2546,9 +2123,7 @@ impl SuzApp {
                     self.visible.clear();
                     self.queue.clear();
                     self.current = None;
-                    self.audio.stop();
-                    self.status = PlaybackState::Stopped;
-                    self.position_ms = 0;
+                    self.stop_playback(cx);
                     self.duration_ms = 0;
                     self.rebuild_rows(cx);
                     self.rebuild_queue_rows(cx);
@@ -2560,9 +2135,8 @@ impl SuzApp {
                 if let Ok(mut slot) = self.client.lock() {
                     *slot = None;
                 }
-                self.audio.stop();
                 self.server = None;
-                self.status = PlaybackState::Stopped;
+                self.stop_playback(cx);
                 self.toast_info("Disconnected — cached library stays available", cx);
             }
             ParsedCommand::Sync => {
@@ -2631,7 +2205,6 @@ impl SuzApp {
             }
             ParsedCommand::Transcode(enabled) => {
                 self.transcode = enabled;
-                self.moodbar_generation.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut slot) = self.client.lock() {
                     if let Some(client) = slot.as_mut() {
                         client.transcode = enabled;
@@ -2639,6 +2212,7 @@ impl SuzApp {
                 }
                 self.persistence
                     .settings([("transcode", Some(enabled.to_string()))]);
+                self.prepare_next(cx);
                 let mode = if enabled {
                     "Opus 128 kbps"
                 } else {

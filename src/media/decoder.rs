@@ -1,7 +1,10 @@
 //! Rodio's built-in codecs plus seekable Ogg Opus for Subsonic streams.
+#[path = "decoder_stream.rs"]
+mod stream;
 use bytes::Bytes;
 use rodio::{ChannelCount, SampleRate, Source, source::SeekError};
 use std::{ffi::c_void, io::Cursor, ptr::NonNull, time::Duration};
+pub use stream::{Feed, Stream};
 
 pub fn is_opus(data: &[u8]) -> bool {
     data.starts_with(b"OggS")
@@ -50,14 +53,18 @@ impl Opus {
             .ok_or_else(|| anyhow::anyhow!("invalid Ogg Opus stream ({error})"))?;
         // SAFETY: The open handle is valid; -1 selects all links.
         let frames = unsafe { op_pcm_total(file.as_ptr(), -1) };
-        Ok(Self {
+        Ok(Self::from_handle(file, data, frames))
+    }
+
+    fn from_handle(file: NonNull<c_void>, data: Bytes, frames: i64) -> Self {
+        Self {
             file,
             _data: data,
             frames,
             buffer: Box::new([0.; 11520]),
             at: 0,
             end: 0,
-        })
+        }
     }
 }
 

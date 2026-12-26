@@ -1,4 +1,3 @@
-
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::StreamExt;
 use reqwest::Client;
@@ -190,6 +189,7 @@ impl SubsonicClient {
         let http = Client::builder()
             .user_agent(format!("suz/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(8))
+            .read_timeout(std::time::Duration::from_secs(30))
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .context("building HTTP client")?;
@@ -283,12 +283,16 @@ impl SubsonicClient {
         &self,
         endpoint: &str,
         params: &[(&str, &str)],
-        cancelled: impl Fn() -> bool,
+        mut ready: Option<tokio::sync::oneshot::Sender<crate::decoder::Stream>>,
     ) -> Result<bytes::Bytes> {
         let url = self.signed_url(endpoint, params)?;
-        let mut response = self
-            .http
-            .get(url)
+        let mut request = self.http.get(url);
+        if endpoint == "stream" {
+            // A transcode may be longer than the API timeout. The per-read
+            // timeout still catches a stalled connection.
+            request = request.timeout(std::time::Duration::from_secs(300));
+        }
+        let mut response = request
             .send()
             .await
             .map_err(|error| anyhow!("network error: {}", error.without_url()))?;
@@ -303,10 +307,8 @@ impl SubsonicClient {
             .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
         let hint = response.content_length().unwrap_or(0).min(64 << 20) as usize;
         let mut data = Vec::new();
+        let mut stream: Option<crate::decoder::Feed> = None;
         loop {
-            if cancelled() {
-                bail!("download superseded");
-            }
             let Some(chunk) = response
                 .chunk()
                 .await
@@ -314,12 +316,23 @@ impl SubsonicClient {
             else {
                 break;
             };
+            if let Some(feed) = &stream {
+                feed.push(&chunk);
+                continue;
+            }
             if data.is_empty() {
                 data.reserve_exact(hint);
             }
             data.extend_from_slice(&chunk);
+            if data.len() >= 32 * 1024
+                && let Some(tx) = ready.take()
+                && crate::decoder::is_opus(&data)
+                && !is_json
+            {
+                stream = Some(crate::decoder::Stream::start(tx, std::mem::take(&mut data)));
+            }
         }
-        let bytes = bytes::Bytes::from(data);
+        let bytes = stream.map_or_else(|| bytes::Bytes::from(data), crate::decoder::Feed::finish);
         if bytes.is_empty() {
             bail!("server returned an empty response");
         }
@@ -370,9 +383,7 @@ impl SubsonicClient {
     pub async fn cover_art(&self, cover_id: &str, size: u32) -> Result<bytes::Bytes> {
         let size = size.to_string();
         let bytes = self
-            .get_bytes("getCoverArt", &[("id", cover_id), ("size", &size)], || {
-                false
-            })
+            .get_bytes("getCoverArt", &[("id", cover_id), ("size", &size)], None)
             .await?;
         anyhow::ensure!(
             !crate::db::is_vinyl_placeholder(&bytes),
@@ -402,15 +413,15 @@ impl SubsonicClient {
     }
 
     pub async fn fetch_stream(&self, track_id: &str) -> Result<bytes::Bytes> {
-        self.fetch_stream_until(track_id, || false).await
+        self.fetch_audio(track_id, None).await
     }
 
-    pub async fn fetch_stream_until(
+    pub async fn fetch_audio(
         &self,
         track_id: &str,
-        cancelled: impl Fn() -> bool,
+        ready: Option<tokio::sync::oneshot::Sender<crate::decoder::Stream>>,
     ) -> Result<bytes::Bytes> {
-        self.get_bytes("stream", &self.stream_params(track_id), cancelled)
+        self.get_bytes("stream", &self.stream_params(track_id), ready)
             .await
     }
 
@@ -563,4 +574,3 @@ fn album_data_from_raw(raw: RawAlbum) -> AlbumData {
         tracks,
     }
 }
-

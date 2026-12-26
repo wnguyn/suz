@@ -3,6 +3,22 @@ very basic navidrome player (obviously vibed sorry I wasn't gonna learn GPUI)\
 <img width="1675" height="1000" alt="image" src="https://github.com/user-attachments/assets/74c3d033-e003-401b-ae1e-6526c257c31b" />
 
 
+## Playback
+
+Use `:trant` to request Data Saver (Opus at 128 kbps) or `:tranf` for original audio.
+An uncached Opus track can start playing while it downloads. Seeks during that
+initial download take effect when the complete file is available.
+
+Suz prepares one track ahead for gapless playback. In Data Saver this uses
+the local cache on every connection and downloads ahead on detected Wi-Fi
+or for a Tailscale server. Detection uses the default network interface,
+`.ts.net` names and Tailscale address ranges. Tailscale can use mobile data,
+and skipping a track may leave an unused download.
+
+When the next track is ready, the player joins the decoded samples directly.
+A late download, audio device interruption or silence in the recording can
+still produce an audible pause.
+
 ## peformance
 - it's around 150mb of usage while listening
 - <= 2% cpu usage
