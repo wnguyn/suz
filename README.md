@@ -16,5 +16,5 @@ very slopped navidrome player (sorry I wasn't gonna learn GPUI)\
 - similar to sioyek with a : command menu for most applications, however it isn't that keyboard oriented
 
 I didn't like all of the available subsonic players and preferred a somewhat modal ui like sioyek but not too terminal-brained.
-You can install using the nix flake lol this is only here because I wanted to use this as a nix flake conviently
+You can install using the nix flake lol this is only here because I wanted to use this as a nix flake conviently :P
 
