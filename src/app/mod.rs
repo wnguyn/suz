@@ -884,10 +884,10 @@ impl SuzApp {
         // another click replaces the target before the quiet period expires.
         if let Some((token, target, since)) = self.pending_seek {
             if token != self.play_token
-                || !matches!(self.status, PlaybackState::Playing | PlaybackState::Paused)
+                || matches!(self.status, PlaybackState::Stopped | PlaybackState::Error)
             {
                 self.pending_seek = None;
-            } else if !self.streaming
+            } else if self.status != PlaybackState::Loading
                 && !self.dragging_seek
                 && since.elapsed() >= Duration::from_millis(90)
             {
@@ -1293,12 +1293,12 @@ impl SuzApp {
         } else {
             target_ms
         };
-        if matches!(self.status, PlaybackState::Playing | PlaybackState::Paused) {
-            if self.streaming {
+        match self.status {
+            PlaybackState::Loading => {
                 self.pending_seek = Some((self.play_token, target, Instant::now()));
-            } else {
-                self.audio.seek(target);
             }
+            PlaybackState::Playing | PlaybackState::Paused => self.audio.seek(target),
+            _ => {}
         }
         self.position_ms = target;
         self.save_playback_state(cx);
@@ -1317,7 +1317,10 @@ impl SuzApp {
             return;
         }
         let target = (fraction.clamp(0.0, 1.0) as f64 * duration as f64).round() as u64;
-        if matches!(self.status, PlaybackState::Playing | PlaybackState::Paused) {
+        if matches!(
+            self.status,
+            PlaybackState::Loading | PlaybackState::Playing | PlaybackState::Paused
+        ) {
             self.pending_seek = Some((self.play_token, target, Instant::now()));
         }
         self.position_ms = target;

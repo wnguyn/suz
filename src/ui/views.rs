@@ -845,6 +845,21 @@ impl SuzApp {
             .flex()
             .items_center()
             .cursor_pointer()
+            .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                if !active || this.dragging_seek {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(px(50.));
+                let (x, y) = (f32::from(delta.x), f32::from(delta.y));
+                let pixels = if x.abs() > y.abs() { -x } else { y };
+                if pixels != 0. {
+                    // One wheel line seeks five seconds. Accumulate trackpad
+                    // motion against the latest preview, even before Started.
+                    let target = this.position_ms as f64 + f64::from(pixels) * 100.;
+                    this.seek_fraction((target / duration_ms as f64) as f32, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| {

@@ -24,7 +24,7 @@ use crate::assets::Assets;
 use crate::db::Db;
 use crate::theme::Theme;
 
-// Direct launches (including cargo run) lack the app bundle's Finder icon.
+// Use the Linux desktop artwork for the Dock on both direct and bundled launches.
 #[cfg(target_os = "macos")]
 fn set_dock_icon() {
     use objc2::{AnyThread, MainThreadMarker};
@@ -121,9 +121,7 @@ fn main() -> anyhow::Result<()> {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             #[cfg(target_os = "macos")]
-            if option_env!("SUZ_PACKAGED").is_none() {
-                set_dock_icon();
-            }
+            set_dock_icon();
             let bundled_fonts: Vec<Cow<'static, [u8]>> = vec![
                 Cow::Borrowed(include_bytes!("../assets/fonts/Selawik-Light.ttf").as_slice()),
                 Cow::Borrowed(include_bytes!("../assets/fonts/Selawik-Regular.ttf").as_slice()),

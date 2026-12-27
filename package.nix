@@ -31,7 +31,7 @@ in rustPlatform.buildRustPackage {
     install -Dm644 assets/azumanga_music_icon.png "$out/share/icons/hicolor/256x256/apps/dev.suz.player.png"
     install -Dm644 ${desktop}/share/applications/dev.suz.player.desktop "$out/share/applications/dev.suz.player.desktop"
   '' + lib.optionalString isDarwin ''
-    app="$out/Applications/Suz.app/Contents"
+    app="$out/Applications/suz.app/Contents"
     mkdir -p "$app/MacOS" "$app/Resources"
     install -m644 assets/Suz.icns "$app/Resources/Suz.icns"
     mv "$out/bin/suz" "$app/MacOS/suz"
@@ -42,7 +42,8 @@ in rustPlatform.buildRustPackage {
       <key>CFBundleExecutable</key><string>suz</string>
       <key>CFBundleIconFile</key><string>Suz.icns</string>
       <key>CFBundleIdentifier</key><string>dev.suz.player</string>
-      <key>CFBundleName</key><string>Suz</string>
+      <key>CFBundleName</key><string>suz</string>
+      <key>CFBundleDisplayName</key><string>suz</string>
       <key>CFBundlePackageType</key><string>APPL</string>
       <key>CFBundleShortVersionString</key><string>$version</string>
       <key>CFBundleVersion</key><string>$version</string>

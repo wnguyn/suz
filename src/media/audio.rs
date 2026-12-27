@@ -186,6 +186,7 @@ enum Mode {
         token: u64,
         duration_ms: u64,
         player: Player,
+        stream: Option<crate::decoder::StreamHandle>,
         next: Option<Prepared>,
         bytes: bytes::Bytes,
     },
@@ -270,9 +271,9 @@ impl AudioEngine {
     pub fn play_stream(&self, token: u64, stream: crate::decoder::Stream, duration_ms: u64) {
         let _ = self.tx.send(Command::Play {
             token,
+            start_ms: stream.handle.position_ms(),
             stream: Some(stream),
             bytes: bytes::Bytes::new(),
-            start_ms: 0,
             duration_ms,
         });
     }
@@ -415,6 +416,7 @@ fn audio_thread(
                         };
                         let _ = events.send(AudioEvent::Started { token });
                     } else {
+                        let handle = stream.as_ref().map(|s| s.handle.clone());
                         let source = match stream {
                             Some(stream) => Ok(Box::new(stream) as Box<dyn rodio::Source + Send>),
                             None => crate::decoder::open(bytes.clone()),
@@ -445,7 +447,7 @@ fn audio_thread(
                         let player = Player::connect_new(sink.as_ref().unwrap().mixer());
                         player.set_volume(volume);
                         player.append(decoder);
-                        if start_ms > 0 {
+                        if start_ms > 0 && handle.is_none() {
                             let _ = player.try_seek(Duration::from_millis(start_ms));
                         }
                         player.play();
@@ -453,6 +455,7 @@ fn audio_thread(
                             token,
                             duration_ms,
                             player,
+                            stream: handle,
                             next: None,
                             bytes,
                         };
@@ -541,6 +544,7 @@ fn audio_thread(
                 Command::Seek { position_ms } => match &mut mode {
                     Mode::Device {
                         player,
+                        stream,
                         duration_ms,
                         bytes,
                         next,
@@ -548,7 +552,7 @@ fn audio_thread(
                     } => {
                         let target = position_ms.min(*duration_ms);
                         let was_paused = player.is_paused();
-                        let seeked_directly = if was_paused {
+                        let seeked_directly = if was_paused || stream.is_some() {
                             false
                         } else {
                             player.try_seek(Duration::from_millis(target)).is_ok()
@@ -561,7 +565,20 @@ fn audio_thread(
                             // from the start to the requested position. Update
                             // the clock first so the UI responds immediately.
                             shared.set_position_ms(target);
-                            if let Ok(decoder) = crate::decoder::open(bytes.clone()) {
+                            if let Some(handle) = stream.as_mut().filter(|_| bytes.is_empty()) {
+                                // Before Complete there are no retained bytes. Replay the
+                                // growing response on a worker, even for a paused player.
+                                let source = handle.restart(target);
+                                *handle = source.handle.clone();
+                                let fresh = Player::connect_new(sink.mixer());
+                                fresh.set_volume(volume);
+                                if was_paused {
+                                    fresh.pause();
+                                }
+                                fresh.append(source);
+                                *player = fresh;
+                            } else if let Ok(decoder) = crate::decoder::open(bytes.clone()) {
+                                *stream = None;
                                 let fresh = Player::connect_new(sink.mixer());
                                 fresh.set_volume(volume);
                                 fresh.append(decoder);
@@ -621,6 +638,7 @@ fn audio_thread(
                 token,
                 duration_ms,
                 player,
+                stream,
                 next,
                 bytes,
             } => {
@@ -634,6 +652,7 @@ fn audio_thread(
                     *token += 1;
                     *duration_ms = item.duration_ms;
                     *bytes = item.bytes;
+                    *stream = None;
                     shared.set_token(*token);
                     shared.set_duration_ms(*duration_ms);
                     shared.set_position_ms(0);
@@ -645,7 +664,10 @@ fn audio_thread(
                 if remaining == 0 {
                     ended = Some((*token, *duration_ms));
                 } else if shared.state() == PlaybackState::Playing {
-                    let pos = player.get_pos().as_millis() as u64;
+                    let pos = stream.as_ref().map_or_else(
+                        || player.get_pos().as_millis() as u64,
+                        |handle| handle.position_ms(),
+                    );
                     shared.set_position_ms(pos);
                 }
             }

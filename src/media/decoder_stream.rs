@@ -1,6 +1,7 @@
-//! Non-seekable libopusfile input for a cold Data Saver start. Only the
+//! Progressive libopusfile input for a cold Data Saver start. Only the
 //! decoder worker may block. Rodio receives up to three seconds of PCM.
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -39,7 +40,7 @@ impl Feed {
         if let Buffer::Growing(data) = &mut *buffer.lock().unwrap() {
             data.extend_from_slice(chunk);
         }
-        signal.notify_one();
+        signal.notify_all();
     }
 
     pub fn finish(self) -> Bytes {
@@ -62,13 +63,14 @@ impl Drop for Feed {
         {
             *data = Buffer::Complete(Bytes::new());
         }
-        signal.notify_one();
+        signal.notify_all();
     }
 }
 
 struct Input {
     shared: Shared,
     offset: usize,
+    active: std::sync::Weak<AtomicU64>,
 }
 
 unsafe extern "C" fn read(input: *mut c_void, dst: *mut u8, len: i32) -> i32 {
@@ -80,12 +82,15 @@ unsafe extern "C" fn read(input: *mut c_void, dst: *mut u8, len: i32) -> i32 {
     let input = unsafe { &mut *input.cast::<Input>() };
     let (buffer, signal) = &*input.shared;
     let Ok(guard) = buffer.lock() else { return -1 };
-    let Ok(guard) = signal.wait_while(
-        guard,
-        |b| matches!(b, Buffer::Growing(v) if v.len() <= input.offset),
-    ) else {
+    let Ok(guard) = signal.wait_while(guard, |b| {
+        input.active.strong_count() > 0
+            && matches!(b, Buffer::Growing(v) if v.len() <= input.offset)
+    }) else {
         return -1;
     };
+    if input.active.strong_count() == 0 {
+        return -1;
+    }
     let bytes: &[u8] = match &*guard {
         Buffer::Growing(data) => data,
         Buffer::Complete(data) => data,
@@ -107,77 +112,150 @@ const CALLBACKS: Callbacks = Callbacks {
 };
 const BLOCK: usize = 4800 * 2; // 100 ms, stereo
 
+// The growing response cannot seek with libopusfile. A new reader can replay
+// its buffered prefix on a worker without starting another HTTP request.
+#[derive(Clone)]
+pub struct StreamHandle {
+    shared: Shared,
+    runtime: tokio::runtime::Handle,
+    position_ms: Arc<AtomicU64>,
+}
+
+impl StreamHandle {
+    pub fn position_ms(&self) -> u64 {
+        self.position_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn restart(&self, target_ms: u64) -> Stream {
+        let (stream, worker) = Stream::new(self.shared.clone(), target_ms, self.runtime.clone());
+        // Release abandoned readers even if the network has stalled.
+        self.shared.1.notify_all();
+        self.runtime
+            .spawn_blocking(move || worker.run(target_ms, None));
+        stream
+    }
+}
+
 pub struct Stream {
+    pub handle: StreamHandle,
     blocks: Receiver<Vec<f32>>,
     current: std::vec::IntoIter<f32>,
     padding: usize,
+    played_samples: u64,
 }
 
 impl Stream {
     pub fn start(ready: tokio::sync::oneshot::Sender<Self>, initial: Vec<u8>) -> Feed {
         let shared = Arc::new((Mutex::new(Buffer::Growing(initial)), Condvar::new()));
-        let feed = Feed(shared.clone());
-        tokio::task::spawn_blocking(move || {
-            let mut input = Input { shared, offset: 0 };
-            // SAFETY: input remains in place until the decoder is dropped.
-            // No close callback is provided, so Rust retains ownership.
-            let file = unsafe {
-                op_open_callbacks(
-                    std::ptr::from_mut(&mut input).cast(),
-                    &CALLBACKS,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                )
-            };
-            let Some(file) = NonNull::new(file) else {
+        let runtime = tokio::runtime::Handle::current();
+        let (stream, worker) = Self::new(shared.clone(), 0, runtime.clone());
+        runtime.spawn_blocking(move || worker.run(0, Some((ready, stream))));
+        Feed(shared)
+    }
+
+    fn new(shared: Shared, target_ms: u64, runtime: tokio::runtime::Handle) -> (Self, Worker) {
+        let (out, blocks) = mpsc::sync_channel(30);
+        let position_ms = Arc::new(AtomicU64::new(target_ms));
+        let active = Arc::downgrade(&position_ms);
+        let stream = Self {
+            handle: StreamHandle {
+                shared: shared.clone(),
+                runtime,
+                position_ms,
+            },
+            blocks,
+            current: Vec::new().into_iter(),
+            padding: 0,
+            played_samples: target_ms.saturating_mul(96),
+        };
+        let input = Input {
+            shared,
+            offset: 0,
+            active,
+        };
+        (stream, Worker { input, out })
+    }
+}
+
+struct Worker {
+    input: Input,
+    out: mpsc::SyncSender<Vec<f32>>,
+}
+
+impl Worker {
+    fn run(
+        self,
+        target_ms: u64,
+        mut startup: Option<(tokio::sync::oneshot::Sender<Stream>, Stream)>,
+    ) {
+        let Self { mut input, out } = self;
+        // SAFETY: input remains in place until the decoder is dropped.
+        // No close callback is provided, so Rust retains ownership.
+        let file = unsafe {
+            op_open_callbacks(
+                std::ptr::from_mut(&mut input).cast(),
+                &CALLBACKS,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        let Some(file) = NonNull::new(file) else {
+            return;
+        };
+        let mut decoder = Opus::from_handle(file, Bytes::new(), -1);
+        // 48 kHz stereo. Reads wait only for the requested audio, and
+        // dropping the previous player cancels its reader on the next read.
+        let mut skip = target_ms.saturating_mul(96) as usize;
+        while skip > 0 {
+            // Decode a packet, then skip its buffered samples in one step.
+            if decoder.next().is_none() {
                 return;
-            };
-            let mut decoder = Opus::from_handle(file, Bytes::new(), -1);
-            let (out, blocks) = mpsc::sync_channel(30);
-            let mut startup = Some((
-                ready,
-                Stream {
-                    blocks,
-                    current: Vec::new().into_iter(),
-                    padding: 0,
-                },
-            ));
-            for index in 1.. {
-                let samples: Vec<_> = decoder.by_ref().take(BLOCK).collect();
-                if samples.is_empty() || out.send(samples).is_err() {
-                    break;
-                }
-                if index == 10
-                    && let Some((tx, stream)) = startup.take()
-                    && tx.send(stream).is_err()
-                {
-                    break;
-                }
             }
-        });
-        feed
+            let buffered = (decoder.end - decoder.at).min(skip - 1);
+            decoder.at += buffered;
+            skip -= buffered + 1;
+        }
+        for index in 1.. {
+            let samples: Vec<_> = decoder.by_ref().take(BLOCK).collect();
+            if samples.is_empty() || out.send(samples).is_err() {
+                break;
+            }
+            if index == 10
+                && let Some((tx, stream)) = startup.take()
+                && tx.send(stream).is_err()
+            {
+                break;
+            }
+        }
     }
 }
 
 impl Iterator for Stream {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        if let Some(sample) = self.current.next() {
-            return Some(sample);
-        }
         if self.padding > 0 {
             self.padding -= 1;
             return Some(0.);
         }
-        match self.blocks.try_recv() {
-            Ok(block) => self.current = block.into_iter(),
-            Err(TryRecvError::Disconnected) => return None,
-            // Never stall the device on a network underrun. Pad whole frames.
-            Err(TryRecvError::Empty) => {
-                self.padding = 959;
-                return Some(0.);
+        if self.current.len() == 0 {
+            match self.blocks.try_recv() {
+                Ok(block) => self.current = block.into_iter(),
+                Err(TryRecvError::Disconnected) => return None,
+                // Never stall the device on a network underrun. Pad whole frames.
+                Err(TryRecvError::Empty) => {
+                    self.padding = 959;
+                    return Some(0.);
+                }
             }
+        }
+        // Count actual PCM only. Padding while waiting for a distant seek
+        // must not advance the playhead. Publish the clock every 10 ms.
+        self.played_samples += 1;
+        if self.played_samples.is_multiple_of(960) {
+            self.handle
+                .position_ms
+                .store(self.played_samples / 96, Ordering::Relaxed);
         }
         self.current.next()
     }
@@ -259,6 +337,36 @@ mod tests {
         let expected: Vec<_> = open(data.into()).unwrap().collect();
         assert_eq!(samples.len(), expected.len());
         assert!(samples == expected);
+    }
+
+    #[tokio::test]
+    async fn seeking_uses_buffered_audio_and_waits_only_for_missing_samples() {
+        let data = opus_fixture();
+        let expected: Vec<_> = open(data.clone().into()).unwrap().collect();
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let feed = Stream::start(ready, data[..32768].to_vec());
+        let mut stream = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Neither direction needs the last part of the response.
+        for target in [800, 125] {
+            stream = stream.handle.restart(target);
+            let block = stream.blocks.recv_timeout(Duration::from_secs(2)).unwrap();
+            let start = target as usize * 96;
+            assert!(block == expected[start..start + BLOCK]);
+        }
+
+        // Skip beyond the buffer, then change our mind while it is stalled.
+        stream = stream.handle.restart(2600);
+        assert!(stream.by_ref().take(BLOCK).all(|x| x == 0.));
+        assert_eq!(stream.handle.position_ms(), 2600);
+        stream = stream.handle.restart(2400);
+        feed.push(&data[32768..]);
+        let block = stream.blocks.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(block == expected[2400 * 96..2400 * 96 + BLOCK]);
+        assert_eq!(feed.finish(), data);
     }
 
     #[tokio::test]

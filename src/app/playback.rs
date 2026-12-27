@@ -198,6 +198,19 @@ impl SuzApp {
         }
     }
 
+    // A seek made while waiting for the first audio should start there
+    // directly, without briefly playing the beginning of the song.
+    fn initial_position(&mut self, fallback: u64) -> u64 {
+        if !self.dragging_seek
+            && let Some((token, target, _)) = self.pending_seek
+            && token == self.play_token
+        {
+            self.pending_seek = None;
+            return target;
+        }
+        fallback
+    }
+
     pub(super) fn start_current_track(&mut self, start_ms: u64, cx: &mut Context<Self>) {
         let Some(song) = self.current.and_then(|at| self.song(at)) else {
             self.stop_playback(cx);
@@ -250,7 +263,13 @@ impl SuzApp {
                                 let _ = this.update(cx, |app, _| {
                                     if app.play_token == token {
                                         app.streaming = true;
-                                        app.audio.play_stream(token, stream, song.duration_ms);
+                                        let target = app.initial_position(0);
+                                        let source = if target == 0 {
+                                            stream
+                                        } else {
+                                            stream.handle.restart(target)
+                                        };
+                                        app.audio.play_stream(token, source, song.duration_ms);
                                     }
                                 });
                             }
@@ -269,8 +288,9 @@ impl SuzApp {
                             app.streaming = false;
                             app.audio.complete(token, bytes.clone());
                         } else {
+                            let target = app.initial_position(start_ms);
                             app.audio
-                                .play_bytes(token, bytes.clone(), start_ms, song.duration_ms);
+                                .play_bytes(token, bytes.clone(), target, song.duration_ms);
                         }
                         app.track_ready(song, bytes, cx);
                     }

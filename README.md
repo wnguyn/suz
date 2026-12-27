@@ -6,8 +6,9 @@ very basic navidrome player (obviously vibed sorry I wasn't gonna learn GPUI)\
 ## Playback
 
 Use `:trant` to request Data Saver (Opus at 128 kbps) or `:tranf` for original audio.
-An uncached Opus track can start playing while it downloads. Seeks during that
-initial download take effect when the complete file is available.
+An uncached Opus track can start playing while it downloads. Click, drag, or scroll
+on the seek bar even before the moodbar appears. Seeking uses the same download.
+If you jump ahead of the buffer, playback resumes when that part arrives.
 
 Suz prepares one track ahead for gapless playback. In Data Saver this uses
 the local cache on every connection and downloads ahead on detected Wi-Fi

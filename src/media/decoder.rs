@@ -4,7 +4,7 @@ mod stream;
 use bytes::Bytes;
 use rodio::{ChannelCount, SampleRate, Source, source::SeekError};
 use std::{ffi::c_void, io::Cursor, ptr::NonNull, time::Duration};
-pub use stream::{Feed, Stream};
+pub use stream::{Feed, Stream, StreamHandle};
 
 pub fn is_opus(data: &[u8]) -> bool {
     data.starts_with(b"OggS")
