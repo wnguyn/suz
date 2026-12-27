@@ -1,9 +1,11 @@
 //! Progressive libopusfile input for a cold Data Saver start. Only the
 //! decoder worker may block. Rodio receives up to three seconds of PCM.
 use super::*;
+use crate::subsonic::OffsetSource;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
+use tokio::sync::oneshot;
 
 #[repr(C)]
 struct Callbacks {
@@ -112,13 +114,37 @@ const CALLBACKS: Callbacks = Callbacks {
 };
 const BLOCK: usize = 4800 * 2; // 100 ms, stereo
 
-// The growing response cannot seek with libopusfile. A new reader can replay
-// its buffered prefix on a worker without starting another HTTP request.
+// Only count complete Ogg pages. The granule is measured in 48 kHz frames
+// regardless of the compressed bitrate.
+fn buffered_ms(shared: &Shared) -> u64 {
+    let data = shared.0.lock().unwrap();
+    let Buffer::Growing(data) = &*data else {
+        return u64::MAX;
+    };
+    // At most one incomplete page plus the preceding complete page.
+    let tail = &data[data.len().saturating_sub(2 * 65536)..];
+    tail.windows(27)
+        .enumerate()
+        .rev()
+        .find_map(|(start, header)| {
+            if !header.starts_with(b"OggS\0") {
+                return None;
+            }
+            let end = start + 27 + header[26] as usize;
+            let sizes = tail.get(start + 27..end)?;
+            let body: usize = sizes.iter().map(|&n| n as usize).sum();
+            let granule = i64::from_le_bytes(header[6..14].try_into().unwrap());
+            (end + body <= tail.len() && granule >= 0).then_some(granule as u64 / 48)
+        })
+        .unwrap_or(0)
+}
+
 #[derive(Clone)]
 pub struct StreamHandle {
     shared: Shared,
     runtime: tokio::runtime::Handle,
     position_ms: Arc<AtomicU64>,
+    source: Option<Arc<OffsetSource>>,
 }
 
 impl StreamHandle {
@@ -127,11 +153,24 @@ impl StreamHandle {
     }
 
     pub fn restart(&self, target_ms: u64) -> Stream {
-        let (stream, worker) = Stream::new(self.shared.clone(), target_ms, self.runtime.clone());
+        let (mut stream, worker) = Stream::new(
+            self.shared.clone(),
+            target_ms,
+            self.runtime.clone(),
+            self.source.clone(),
+        );
         // Release abandoned readers even if the network has stalled.
         self.shared.1.notify_all();
-        self.runtime
-            .spawn_blocking(move || worker.run(target_ms, None));
+        if let Some(source) = self.source.clone()
+            && target_ms >= 1000
+        {
+            let (cancel, cancelled) = oneshot::channel();
+            stream.cancel = Some(cancel);
+            self.runtime.spawn(worker.seek(target_ms, source, cancelled));
+        } else {
+            self.runtime
+                .spawn_blocking(move || worker.run(target_ms, None));
+        }
         stream
     }
 }
@@ -142,18 +181,29 @@ pub struct Stream {
     current: std::vec::IntoIter<f32>,
     padding: usize,
     played_samples: u64,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 impl Stream {
-    pub fn start(ready: tokio::sync::oneshot::Sender<Self>, initial: Vec<u8>) -> Feed {
+    pub fn start(
+        ready: oneshot::Sender<Self>,
+        initial: Vec<u8>,
+        source: Option<OffsetSource>,
+    ) -> Feed {
         let shared = Arc::new((Mutex::new(Buffer::Growing(initial)), Condvar::new()));
         let runtime = tokio::runtime::Handle::current();
-        let (stream, worker) = Self::new(shared.clone(), 0, runtime.clone());
+        let (stream, worker) =
+            Self::new(shared.clone(), 0, runtime.clone(), source.map(Arc::new));
         runtime.spawn_blocking(move || worker.run(0, Some((ready, stream))));
         Feed(shared)
     }
 
-    fn new(shared: Shared, target_ms: u64, runtime: tokio::runtime::Handle) -> (Self, Worker) {
+    fn new(
+        shared: Shared,
+        target_ms: u64,
+        runtime: tokio::runtime::Handle,
+        source: Option<Arc<OffsetSource>>,
+    ) -> (Self, Worker) {
         let (out, blocks) = mpsc::sync_channel(30);
         let position_ms = Arc::new(AtomicU64::new(target_ms));
         let active = Arc::downgrade(&position_ms);
@@ -162,10 +212,12 @@ impl Stream {
                 shared: shared.clone(),
                 runtime,
                 position_ms,
+                source,
             },
             blocks,
             current: Vec::new().into_iter(),
             padding: 0,
+            cancel: None,
             played_samples: target_ms.saturating_mul(96),
         };
         let input = Input {
@@ -183,51 +235,118 @@ struct Worker {
 }
 
 impl Worker {
+    async fn seek(
+        self,
+        target_ms: u64,
+        source: Arc<OffsetSource>,
+        cancelled: oneshot::Receiver<()>,
+    ) {
+        let mut resume_ms = target_ms;
+        if target_ms > buffered_ms(&self.input.shared) {
+            // Decode the offset response separately. Its first packet is
+            // already at the requested whole second, even for a long song.
+            let shared = Arc::new((Mutex::new(Buffer::Growing(Vec::new())), Condvar::new()));
+            let segment = Worker {
+                input: Input {
+                    shared: shared.clone(),
+                    offset: 0,
+                    active: self.input.active.clone(),
+                },
+                out: self.out.clone(),
+            };
+            let decoder =
+                tokio::task::spawn_blocking(move || segment.run(target_ms % 1000, None));
+            let fetched = tokio::select! {
+                _ = cancelled => return,
+                result = source.fetch(target_ms / 1000, Feed(shared)) => result.is_ok(),
+                // Do not wait for a busy transcoder once the original
+                // download has caught up with the requested position.
+                _ = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if buffered_ms(&self.input.shared) >= target_ms {
+                            break;
+                        }
+                    }
+                } => false,
+            };
+            // Dropping the fetch closes its feed. Drain any decoded blocks
+            // before resuming from the original at the next unsent sample.
+            let samples = decoder.await.unwrap_or(0);
+            if fetched && samples > 0 {
+                return;
+            }
+            resume_ms += samples / 96;
+        }
+        tokio::task::spawn_blocking(move || self.run(resume_ms, None));
+    }
+
     fn run(
         self,
         target_ms: u64,
-        mut startup: Option<(tokio::sync::oneshot::Sender<Stream>, Stream)>,
-    ) {
+        mut startup: Option<(oneshot::Sender<Stream>, Stream)>,
+    ) -> u64 {
         let Self { mut input, out } = self;
-        // SAFETY: input remains in place until the decoder is dropped.
-        // No close callback is provided, so Rust retains ownership.
-        let file = unsafe {
-            op_open_callbacks(
-                std::ptr::from_mut(&mut input).cast(),
-                &CALLBACKS,
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut(),
-            )
+        let complete = match &*input.shared.0.lock().unwrap() {
+            Buffer::Complete(bytes) => Some(bytes.clone()),
+            Buffer::Growing(_) => None,
         };
-        let Some(file) = NonNull::new(file) else {
-            return;
-        };
-        let mut decoder = Opus::from_handle(file, Bytes::new(), -1);
-        // 48 kHz stereo. Reads wait only for the requested audio, and
-        // dropping the previous player cancels its reader on the next read.
-        let mut skip = target_ms.saturating_mul(96) as usize;
-        while skip > 0 {
-            // Decode a packet, then skip its buffered samples in one step.
-            if decoder.next().is_none() {
-                return;
+        let mut decoder = if let Some(bytes) = complete {
+            // The cache download can finish while an offset request is in
+            // flight. Seek directly instead of decoding the whole prefix.
+            let Ok(mut opus) = Opus::new(bytes) else {
+                return 0;
+            };
+            if target_ms > 0 && opus.try_seek(Duration::from_millis(target_ms)).is_err() {
+                return 0;
             }
-            let buffered = (decoder.end - decoder.at).min(skip - 1);
-            decoder.at += buffered;
-            skip -= buffered + 1;
-        }
+            opus
+        } else {
+            // SAFETY: input remains in place until the decoder is dropped.
+            // No close callback is provided, so Rust retains ownership.
+            let file = unsafe {
+                op_open_callbacks(
+                    std::ptr::from_mut(&mut input).cast(),
+                    &CALLBACKS,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            let Some(file) = NonNull::new(file) else {
+                return 0;
+            };
+            let mut decoder = Opus::from_handle(file, Bytes::new(), -1);
+            // 48 kHz stereo. Reads wait only for the requested audio, and
+            // dropping the previous player cancels its reader on the next read.
+            let mut skip = target_ms.saturating_mul(96) as usize;
+            while skip > 0 {
+                // Decode a packet, then skip its buffered samples in one step.
+                if decoder.next().is_none() {
+                    return 0;
+                }
+                let buffered = (decoder.end - decoder.at).min(skip - 1);
+                decoder.at += buffered;
+                skip -= buffered + 1;
+            }
+            decoder
+        };
+        let mut sent = 0;
         for index in 1.. {
             let samples: Vec<_> = decoder.by_ref().take(BLOCK).collect();
+            let count = samples.len() as u64;
             if samples.is_empty() || out.send(samples).is_err() {
                 break;
             }
-            if index == 10
+            sent += count;
+            if index == 3
                 && let Some((tx, stream)) = startup.take()
                 && tx.send(stream).is_err()
             {
                 break;
             }
         }
+        sent
     }
 }
 
@@ -283,7 +402,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_unblocks_the_worker() {
         let (ready, rx) = tokio::sync::oneshot::channel();
-        drop(Stream::start(ready, b"OggS".to_vec()));
+        drop(Stream::start(ready, b"OggS".to_vec(), None));
         assert!(
             tokio::time::timeout(Duration::from_secs(2), rx)
                 .await
@@ -324,7 +443,7 @@ mod tests {
     async fn starts_before_eof_and_preserves_opus_trim() {
         let data = opus_fixture();
         let (ready, rx) = tokio::sync::oneshot::channel();
-        let feed = Stream::start(ready, Vec::new());
+        let feed = Stream::start(ready, Vec::new(), None);
         for chunk in data.chunks(317) {
             feed.push(chunk);
         }
@@ -344,7 +463,7 @@ mod tests {
         let data = opus_fixture();
         let expected: Vec<_> = open(data.clone().into()).unwrap().collect();
         let (ready, rx) = tokio::sync::oneshot::channel();
-        let feed = Stream::start(ready, data[..32768].to_vec());
+        let feed = Stream::start(ready, data[..32768].to_vec(), None);
         let mut stream = tokio::time::timeout(Duration::from_secs(2), rx)
             .await
             .unwrap()
@@ -367,6 +486,55 @@ mod tests {
         let block = stream.blocks.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(block == expected[2400 * 96..2400 * 96 + BLOCK]);
         assert_eq!(feed.finish(), data);
+    }
+
+    #[tokio::test]
+    async fn distant_seek_plays_the_offset_response_while_original_is_stalled() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut client = crate::subsonic::SubsonicClient::new(&url, "test", "test").unwrap();
+        client.transcode = true;
+        let (release, wait) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let request = || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut socket).read_line(&mut line).unwrap();
+                (socket, line)
+            };
+            let (mut full, line) = request();
+            assert!(!line.contains("timeOffset"));
+            let data = opus_fixture();
+            write!(full, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len()).unwrap();
+            full.write_all(&data[..16384]).unwrap();
+
+            let (mut extensions, line) = request();
+            assert!(line.contains("getOpenSubsonicExtensions"));
+            let json = r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"transcodeOffset","versions":[1]}]}}"#;
+            write!(extensions, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{json}", json.len()).unwrap();
+            let (mut offset, line) = request();
+            assert!(line.contains("timeOffset=2") && line.contains("id=tone"));
+            assert!(line.contains("format=opus") && line.contains("maxBitRate=128"));
+            let clip = include_bytes!("../../dev/fixtures/test-tone.opus");
+            write!(offset, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", clip.len()).unwrap();
+            offset.write_all(clip).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            full.write_all(&data[16384..]).unwrap();
+            data
+        });
+        let (ready, rx) = oneshot::channel();
+        let work = tokio::spawn(async move { client.fetch_audio("tone", Some(ready)).await });
+        let stream = tokio::time::timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+        let offset = stream.handle.restart(2125);
+        let block = tokio::task::spawn_blocking(move || {
+            offset.blocks.recv_timeout(Duration::from_secs(3)).unwrap()
+        }).await.unwrap();
+        let clip = Bytes::from_static(include_bytes!("../../dev/fixtures/test-tone.opus"));
+        let expected: Vec<_> = open(clip).unwrap().skip(125 * 96).take(BLOCK).collect();
+        assert!(block == expected);
+        release.send(()).unwrap();
+        assert_eq!(work.await.unwrap().unwrap(), server.join().unwrap());
     }
 
     #[tokio::test]

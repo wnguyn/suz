@@ -20,6 +20,68 @@ pub struct SubsonicClient {
     password: String,
     http: Client,
     pub transcode: bool,
+    offsets: std::sync::Arc<tokio::sync::OnceCell<bool>>,
+}
+
+// A seek response is transient. Only the original stream may populate the
+// track cache or be used to compute the moodbar.
+pub struct OffsetSource {
+    client: SubsonicClient,
+    track: String,
+    full_length: Option<u64>,
+}
+
+impl OffsetSource {
+    pub async fn fetch(&self, seconds: u64, feed: crate::decoder::Feed) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Extensions {
+            #[serde(rename = "openSubsonicExtensions")]
+            entries: Vec<Extension>,
+        }
+        #[derive(Deserialize)]
+        struct Extension {
+            name: String,
+            versions: Vec<u32>,
+        }
+        let supported = self
+            .client
+            .offsets
+            .get_or_try_init(|| async {
+                let list: Extensions = self.client.get_json("getOpenSubsonicExtensions", &[]).await?;
+                Ok::<_, anyhow::Error>(list.entries.iter().any(|e| {
+                    e.name == "transcodeOffset" && e.versions.contains(&1)
+                }))
+            })
+            .await?;
+        if !supported {
+            bail!("server does not support offset streaming");
+        }
+
+        let offset = seconds.to_string();
+        let mut params = self.client.stream_params(&self.track);
+        params.push(("timeOffset", &offset));
+        let url = self.client.signed_url("stream", &params)?;
+        let mut response = self
+            .client
+            .http
+            .get(url)
+            .timeout(std::time::Duration::from_secs(300))
+            .send()
+            .await?
+            .error_for_status()?;
+        // Navidrome ignores timeOffset for original files. Reject an
+        // unchanged full response instead of playing it at the wrong time.
+        if let Some(len) = response.content_length()
+            && self.full_length.is_some_and(|full| len >= full)
+        {
+            bail!("server returned the entire track");
+        }
+        while let Some(chunk) = response.chunk().await? {
+            feed.push(&chunk);
+        }
+        feed.finish();
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -199,6 +261,7 @@ impl SubsonicClient {
             password: password.to_string(),
             http,
             transcode: false,
+            offsets: Default::default(),
         })
     }
 
@@ -283,7 +346,7 @@ impl SubsonicClient {
         &self,
         endpoint: &str,
         params: &[(&str, &str)],
-        mut ready: Option<tokio::sync::oneshot::Sender<crate::decoder::Stream>>,
+        mut ready: Option<(&str, tokio::sync::oneshot::Sender<crate::decoder::Stream>)>,
     ) -> Result<bytes::Bytes> {
         let url = self.signed_url(endpoint, params)?;
         let mut request = self.http.get(url);
@@ -324,12 +387,21 @@ impl SubsonicClient {
                 data.reserve_exact(hint);
             }
             data.extend_from_slice(&chunk);
-            if data.len() >= 32 * 1024
-                && let Some(tx) = ready.take()
+            if data.len() >= 4096
+                && let Some((id, tx)) = ready.take()
                 && crate::decoder::is_opus(&data)
                 && !is_json
             {
-                stream = Some(crate::decoder::Stream::start(tx, std::mem::take(&mut data)));
+                let source = self.transcode.then(|| OffsetSource {
+                    client: self.clone(),
+                    track: id.to_owned(),
+                    full_length: response.content_length(),
+                });
+                stream = Some(crate::decoder::Stream::start(
+                    tx,
+                    std::mem::take(&mut data),
+                    source,
+                ));
             }
         }
         let bytes = stream.map_or_else(|| bytes::Bytes::from(data), crate::decoder::Feed::finish);
@@ -421,8 +493,12 @@ impl SubsonicClient {
         track_id: &str,
         ready: Option<tokio::sync::oneshot::Sender<crate::decoder::Stream>>,
     ) -> Result<bytes::Bytes> {
-        self.get_bytes("stream", &self.stream_params(track_id), ready)
-            .await
+        self.get_bytes(
+            "stream",
+            &self.stream_params(track_id),
+            ready.map(|tx| (track_id, tx)),
+        )
+        .await
     }
 
     pub async fn scrobble(&self, track_id: &str, submission: bool) -> Result<()> {

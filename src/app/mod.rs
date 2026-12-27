@@ -91,6 +91,25 @@ pub enum DragSplit {
     Right,
 }
 
+pub(crate) struct SplitDrag {
+    which: DragSplit,
+    press_x: f32,
+    start_width: f32,
+    moved: bool,
+}
+
+impl SplitDrag {
+    fn width_at(&mut self, x: f32) -> Option<f32> {
+        let delta = x - self.press_x;
+        // Ignore click jitter and preserve the grab point within the handle.
+        if !self.moved && delta.abs() < 4.0 {
+            return None;
+        }
+        self.moved = true;
+        Some(self.start_width + delta)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepeatMode {
     Off,
@@ -241,7 +260,7 @@ pub struct SuzApp {
     // Resizable columns and draggable controls
     pub left_frac: f32,
     pub center_frac: f32,
-    pub drag_split: Option<DragSplit>,
+    pub(crate) drag_split: Option<SplitDrag>,
     pub dragging_seek: bool,
     pending_seek: Option<(u64, u64, Instant)>,
     pub seek_slider_x: f32,
@@ -2732,38 +2751,24 @@ impl SuzApp {
         cx.stop_propagation();
     }
 
-    fn apply_split_drag(&mut self, x: f32, width: f32) {
-        let usable = (width - 2.0 * SPLITTER_WIDTH).max(120.0);
-        let (left, center, _right) = layout_widths(width, self.left_frac, self.center_frac);
-        let min_left = 210.0_f32.min(usable * 0.28);
-        let min_center = 300.0_f32.min(usable * 0.34);
-        let min_right = 320.0_f32.min(usable * 0.30);
-        match self.drag_split {
-            Some(DragSplit::Left) => {
-                let max_left = (usable - min_center - min_right).max(min_left);
-                let new_left = (x - SPLITTER_WIDTH * 0.5).clamp(min_left, max_left);
-                self.left_frac = new_left / usable;
-                self.center_frac = center / usable;
-            }
-            Some(DragSplit::Right) => {
-                let max_center = (usable - left - min_right).max(min_center);
-                let split_center = left + SPLITTER_WIDTH + SPLITTER_WIDTH * 0.5;
-                let new_center = (x - split_center).clamp(min_center, max_center);
-                self.left_frac = left / usable;
-                self.center_frac = new_center / usable;
-            }
-            None => {}
-        }
-    }
-
     pub fn on_splitter_mouse_down(
         &mut self,
         which: DragSplit,
-        _event: &gpui::MouseDownEvent,
-        _window: &mut Window,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drag_split = Some(which);
+        let width = f32::from(window.viewport_size().width);
+        let (left, center, _) = layout_widths(width, self.left_frac, self.center_frac);
+        self.drag_split = Some(SplitDrag {
+            which,
+            press_x: f32::from(event.position.x),
+            start_width: match which {
+                DragSplit::Left => left,
+                DragSplit::Right => center,
+            },
+            moved: false,
+        });
         cx.stop_propagation();
     }
 
@@ -2773,38 +2778,39 @@ impl SuzApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dragging_seek {
-            if event.pressed_button == Some(MouseButton::Left) {
-                self.apply_seek_from_x(f32::from(event.position.x), cx);
-                cx.stop_propagation();
-            } else {
-                self.dragging_seek = false;
-            }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_drag(cx);
+            return;
         }
-        if self.drag_split.is_some() && event.pressed_button == Some(MouseButton::Left) {
-            let width = f32::from(window.viewport_size().width);
-            self.apply_split_drag(f32::from(event.position.x), width);
-            cx.notify();
+        let x = f32::from(event.position.x);
+        if self.dragging_seek {
+            self.apply_seek_from_x(x, cx);
             cx.stop_propagation();
+        } else if let Some(drag) = &mut self.drag_split {
+            cx.stop_propagation();
+            let Some(new_width) = drag.width_at(x) else {
+                return;
+            };
+            let width = f32::from(window.viewport_size().width);
+            let usable = (width - 2.0 * SPLITTER_WIDTH).max(120.0);
+            let (left, center, _) = layout_widths(width, self.left_frac, self.center_frac);
+            let (left, center, _) = match drag.which {
+                DragSplit::Left => layout_widths(width, new_width / usable, center / usable),
+                DragSplit::Right => layout_widths(width, left / usable, new_width / usable),
+            };
+            self.left_frac = left / usable;
+            self.center_frac = center / usable;
+            cx.notify();
         }
     }
 
-    pub fn on_mouse_up(
-        &mut self,
-        _event: &gpui::MouseUpEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut changed = false;
-        if self.dragging_seek {
-            self.dragging_seek = false;
-            changed = true;
-        }
-        if self.drag_split.take().is_some() {
-            changed = true;
+    pub fn finish_drag(&mut self, cx: &mut Context<Self>) {
+        let resized = self.drag_split.take().is_some_and(|drag| drag.moved);
+        if resized {
             self.save_playback_state(cx);
         }
-        if changed {
+        if self.dragging_seek || resized {
+            self.dragging_seek = false;
             cx.notify();
         }
     }
@@ -2845,3 +2851,18 @@ use gpui::prelude::*;
 use gpui::{div, rgb};
 #[allow(dead_code)]
 fn _assert_mouse_button(_: MouseButton) {}
+
+#[cfg(test)]
+#[test]
+fn divider_clicks_preserve_width_and_drags_follow_the_press_offset() {
+    let mut drag = SplitDrag {
+        which: DragSplit::Right,
+        press_x: 903.,
+        start_width: 500.,
+        moved: false,
+    };
+    assert_eq!(drag.width_at(903.), None);
+    assert_eq!(drag.width_at(900.), None);
+    assert_eq!(drag.width_at(953.), Some(550.));
+    assert_eq!(drag.width_at(903.), Some(500.));
+}
