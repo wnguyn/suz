@@ -352,6 +352,17 @@ fn wav_header_frames(data: &[u8]) -> Option<()> {
     data.windows(4).any(|w| w == b"data").then_some(())
 }
 
+fn open_sink() -> Option<MixerDeviceSink> {
+    let sink: Option<MixerDeviceSink> = match DeviceSinkBuilder::open_default_sink() {
+        Ok(sink) => Some(sink),
+        Err(error) => {
+            log::warn!("audio output unavailable: {error}");
+            None
+        }
+    };
+    sink
+}
+
 fn audio_thread(
     rx: Receiver<Command>,
     events: Sender<AudioEvent>,
@@ -424,9 +435,7 @@ fn audio_thread(
                     mode = Mode::Idle;
 
                     if sink.is_none() {
-                        sink = DeviceSinkBuilder::open_default_sink()
-                            .inspect_err(|error| log::warn!("audio output unavailable: {error}"))
-                            .ok();
+                        sink = open_sink();
                     }
                     if sink.is_none() {
                         shared.set_state(PlaybackState::Playing);
