@@ -180,6 +180,8 @@ pub struct Stream {
     blocks: Receiver<Vec<f32>>,
     current: std::vec::IntoIter<f32>,
     padding: usize,
+    recovery: std::collections::VecDeque<Vec<f32>>,
+    stalled: bool,
     played_samples: u64,
     cancel: Option<oneshot::Sender<()>>,
 }
@@ -217,6 +219,8 @@ impl Stream {
             blocks,
             current: Vec::new().into_iter(),
             padding: 0,
+            recovery: std::collections::VecDeque::with_capacity(3),
+            stalled: false,
             cancel: None,
             played_samples: target_ms.saturating_mul(96),
         };
@@ -339,7 +343,7 @@ impl Worker {
                 break;
             }
             sent += count;
-            if index == 3
+            if index == 6
                 && let Some((tx, stream)) = startup.take()
                 && tx.send(stream).is_err()
             {
@@ -358,15 +362,22 @@ impl Iterator for Stream {
             return Some(0.);
         }
         if self.current.len() == 0 {
-            match self.blocks.try_recv() {
-                Ok(block) => self.current = block.into_iter(),
-                Err(TryRecvError::Disconnected) => return None,
-                // Never stall the device on a network underrun. Pad whole frames.
-                Err(TryRecvError::Empty) => {
-                    self.padding = 959;
-                    return Some(0.);
+            // After a stall rebuild 300 ms of headroom before resuming,
+            // so a slow connection doesn't alternate audio and silence on
+            // every packet. EOF always drains the remaining partial buffer.
+            while self.recovery.len() < if self.stalled { 3 } else { 1 } {
+                match self.blocks.try_recv() {
+                    Ok(block) => self.recovery.push_back(block),
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {
+                        self.stalled = true;
+                        self.padding = 959;
+                        return Some(0.);
+                    }
                 }
             }
+            self.stalled = false;
+            self.current = self.recovery.pop_front()?.into_iter();
         }
         // Count actual PCM only. Padding while waiting for a distant seek
         // must not advance the playhead. Publish the clock every 10 ms.
@@ -398,6 +409,25 @@ impl Source for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn underrun_rebuilds_headroom_and_drains_short_tail() {
+        let shared = Arc::new((Mutex::new(Buffer::Growing(vec![])), Condvar::new()));
+        let (mut stream, worker) = Stream::new(shared, 0, tokio::runtime::Handle::current(), None);
+        for value in [1., 2., 3.] {
+            assert!(stream.by_ref().take(960).all(|sample| sample == 0.));
+            worker.out.send(vec![value; BLOCK]).unwrap();
+        }
+        assert_eq!(stream.handle.position_ms(), 0);
+        for value in [1., 2., 3.] {
+            assert!(stream.by_ref().take(BLOCK).all(|sample| sample == value));
+        }
+        assert_eq!(stream.handle.position_ms(), 300);
+        assert!(stream.by_ref().take(960).all(|sample| sample == 0.));
+        worker.out.send(vec![4.; 60]).unwrap();
+        drop(worker);
+        assert_eq!(stream.collect::<Vec<_>>(), vec![4.; 60]);
+    }
 
     #[tokio::test]
     async fn cancellation_unblocks_the_worker() {

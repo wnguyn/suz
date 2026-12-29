@@ -105,7 +105,7 @@ enum Slot {
         image: Arc<RenderImage>,
         last_used: u64,
     },
-    Failed,
+    Failed(std::time::Instant),
 }
 
 pub struct ArtworkStore {
@@ -231,7 +231,7 @@ impl ArtworkStore {
                     .update(cx, |store, cx| {
                         if matches!(
                             store.slots.get(&key),
-                            Some(Slot::Failed | Slot::Loading { .. })
+                            Some(Slot::Failed(_) | Slot::Loading { .. })
                         ) {
                             store.slots.remove(&key);
                             App::notify(cx, requester);
@@ -248,8 +248,8 @@ impl ArtworkStore {
 
     fn clear_previews(&mut self, cx: &mut App) {
         self.preview_task = None;
-        self.painted_previews.clear();
-        for (_, image) in self.previews.drain() {
+        self.previews.clear();
+        for (_, (_, image)) in self.painted_previews.drain() {
             cx.drop_image(image, None);
         }
     }
@@ -470,9 +470,7 @@ impl ArtworkStore {
                     // A successful thumbnail response can still be a placeholder.
                     // Prefer the player's artwork even over an already-ready tile.
                     if let Some(thumbnail) = thumbnail {
-                        if let Some(old) = store.previews.remove(&key) {
-                            cx.drop_image(old, None);
-                        }
+                        store.previews.remove(&key);
                         store.finish(key, Ok(thumbnail), cx);
                     }
                 } else {
@@ -485,11 +483,18 @@ impl ArtworkStore {
 
     fn preview(&mut self, key: &CoverRef<'_>) -> Option<Arc<RenderImage>> {
         let image = self.previews.get(key)?;
-        self.painted_previews
-            .entry(image.id.0)
-            .or_insert_with(|| (self.frame, image.clone()))
-            .0 = self.frame;
-        Some(image.clone())
+        // GPUI 0.2.2's Metal atlas may keep a removed key until the whole
+        // texture is freed. Never paint or release that key again. Keep the
+        // cached pixels separate and give each residency a fresh image ID.
+        let entry = self.painted_previews.entry(image.id.0);
+        let (last, painted) = match entry {
+            hashbrown::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            hashbrown::hash_map::Entry::Vacant(entry) => {
+                entry.insert((self.frame, fresh_preview(image)?))
+            }
+        };
+        *last = self.frame;
+        Some(painted.clone())
     }
 
     /// Passing tiles may reuse a preview until the scroll settles.
@@ -578,7 +583,8 @@ impl ArtworkStore {
                     }
                     return None;
                 }
-                Slot::Failed => return None,
+                Slot::Failed(at) if at.elapsed().as_secs() < 15 => return None,
+                Slot::Failed(_) => {}
             }
         }
         let key = ArtKey {
@@ -758,7 +764,7 @@ impl ArtworkStore {
             }
             Err(error) => {
                 log::debug!("cover art {} unavailable: {error}", key.cover_id);
-                Slot::Failed
+                Slot::Failed(std::time::Instant::now())
             }
         };
         match self.slots.insert(key, slot) {
@@ -909,6 +915,18 @@ fn decode_thumbnail(
     (image, preview)
 }
 
+fn fresh_preview(cached: &RenderImage) -> Option<Arc<RenderImage>> {
+    let size = cached.size(0);
+    let pixels = image::RgbaImage::from_raw(
+        size.width.0 as u32,
+        size.height.0 as u32,
+        cached.as_bytes(0)?.to_vec(),
+    )?;
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![
+        image::Frame::new(pixels)
+    ])))
+}
+
 fn scaled_cover(image: &RenderImage, edge: u32) -> Option<Arc<RenderImage>> {
     let size = image.size(0);
     let (w, h) = (size.width.0 as u32, size.height.0 as u32);
@@ -992,6 +1010,16 @@ pub fn decode_ambient(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repainting_a_cached_preview_uses_a_new_atlas_key() {
+        let cached = render_pixels(image::RgbaImage::from_pixel(32, 16, image::Rgba([1, 2, 3, 255])));
+        let first = fresh_preview(&cached).unwrap();
+        let second = fresh_preview(&cached).unwrap();
+        assert_ne!(first.id.0, cached.id.0);
+        assert_ne!(first.id.0, second.id.0);
+        assert_eq!(second.as_bytes(0), cached.as_bytes(0));
+    }
 
     #[test]
     fn decode_downsizes_and_swaps_to_bgra() {

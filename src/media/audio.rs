@@ -12,7 +12,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
+use super::pcm::{Format, Pcm};
+use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source, source::UniformSourceIterator};
+
+fn output_format(sink: &MixerDeviceSink) -> Format {
+    Format(sink.config().channel_count(), sink.config().sample_rate())
+}
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -110,6 +115,7 @@ impl SharedPlayback {
 #[derive(Clone, Debug)]
 pub enum AudioEvent {
     Started { token: u64 },
+    Scrobble { token: u64 },
     Transition { token: u64, generation: u64 },
     Ended { token: u64 },
     Error { token: u64, message: String },
@@ -158,11 +164,12 @@ struct Prepared {
 impl Prepared {
     fn append(
         player: &Player,
+        format: Format,
         generation: u64,
         duration_ms: u64,
         bytes: bytes::Bytes,
     ) -> anyhow::Result<Self> {
-        let decoder = crate::decoder::open(bytes.clone())?;
+        let decoder = Pcm::open(bytes.clone(), 0, format)?;
         let duration_ms = if duration_ms == 0 {
             decoder.total_duration().map_or(0, |d| d.as_millis() as u64)
         } else {
@@ -180,12 +187,40 @@ impl Prepared {
     }
 }
 
+// Count playback progress, excluding the initial resume offset and jumps.
+// Zero remaining means either no known duration or already submitted.
+struct Listen {
+    remaining_ms: u64,
+    last_ms: u64,
+}
+
+impl Listen {
+    fn new(duration_ms: u64, start_ms: u64) -> Self {
+        Self {
+            remaining_ms: duration_ms.saturating_mul(66).div_ceil(100),
+            last_ms: start_ms,
+        }
+    }
+
+    fn advance(&mut self, position_ms: u64) -> bool {
+        if self.remaining_ms == 0 {
+            return false;
+        }
+        let played = position_ms.saturating_sub(self.last_ms);
+        self.last_ms = position_ms;
+        self.remaining_ms = self.remaining_ms.saturating_sub(played);
+        self.remaining_ms == 0
+    }
+}
+
 enum Mode {
     Idle,
     Device {
         token: u64,
         duration_ms: u64,
         player: Player,
+        offset_ms: u64,
+        listen: Listen,
         stream: Option<crate::decoder::StreamHandle>,
         next: Option<Prepared>,
         bytes: bytes::Bytes,
@@ -208,7 +243,6 @@ impl Mode {
 pub struct AudioEngine {
     tx: Sender<Command>,
     shared: Arc<SharedPlayback>,
-    device_available: bool,
 }
 
 impl AudioEngine {
@@ -218,18 +252,14 @@ impl AudioEngine {
         let (event_tx, event_rx) = mpsc::channel();
         let shared = Arc::new(SharedPlayback::new());
         let thread_shared = shared.clone();
-        let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let thread_available = available.clone();
         std::thread::Builder::new()
             .name("suz-audio".into())
-            .spawn(move || audio_thread(cmd_rx, event_tx, thread_shared, thread_available))
+            .spawn(move || audio_thread(cmd_rx, event_tx, thread_shared))
             .expect("spawn audio thread");
-        let device_available = available.load(Ordering::Relaxed);
         (
             Self {
                 tx: cmd_tx,
                 shared,
-                device_available,
             },
             event_rx,
         )
@@ -237,10 +267,6 @@ impl AudioEngine {
 
     pub fn shared(&self) -> &Arc<SharedPlayback> {
         &self.shared
-    }
-
-    pub fn device_available(&self) -> bool {
-        self.device_available
     }
 
     /// UI-initiated loading state, before bytes have reached the audio thread.
@@ -330,19 +356,10 @@ fn audio_thread(
     rx: Receiver<Command>,
     events: Sender<AudioEvent>,
     shared: Arc<SharedPlayback>,
-    device_available: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let sink: Option<MixerDeviceSink> = match DeviceSinkBuilder::open_default_sink() {
-        Ok(sink) => {
-            device_available.store(true, Ordering::Relaxed);
-            Some(sink)
-        }
-        Err(error) => {
-            log::warn!("audio output unavailable, using silent playback clock: {error}");
-            None
-        }
-    };
-
+    // Open at first play so Bluetooth devices connected after launch are
+    // eligible. Retry on a later play if the output was unavailable.
+    let mut sink: Option<MixerDeviceSink> = None;
     let mut volume = 0.8_f32;
     let mut mode = Mode::Idle;
     let mut deferred = None;
@@ -407,6 +424,11 @@ fn audio_thread(
                     mode = Mode::Idle;
 
                     if sink.is_none() {
+                        sink = DeviceSinkBuilder::open_default_sink()
+                            .inspect_err(|error| log::warn!("audio output unavailable: {error}"))
+                            .ok();
+                    }
+                    if sink.is_none() {
                         shared.set_state(PlaybackState::Playing);
                         mode = Mode::Silent {
                             token,
@@ -417,9 +439,14 @@ fn audio_thread(
                         let _ = events.send(AudioEvent::Started { token });
                     } else {
                         let handle = stream.as_ref().map(|s| s.handle.clone());
-                        let source = match stream {
-                            Some(stream) => Ok(Box::new(stream) as Box<dyn rodio::Source + Send>),
-                            None => crate::decoder::open(bytes.clone()),
+                        let sink = sink.as_ref().unwrap();
+                        let format = output_format(sink);
+                        let source: anyhow::Result<Box<dyn Source + Send>> = match stream {
+                            Some(stream) => Ok(Box::new(UniformSourceIterator::new(
+                                stream, format.0, format.1,
+                            ))),
+                            None => Pcm::open(bytes.clone(), start_ms, format)
+                                .map(|pcm| Box::new(pcm) as Box<dyn Source + Send>),
                         };
                         let decoder = match source {
                             Ok(decoder) => decoder,
@@ -444,14 +471,14 @@ fn audio_thread(
                             decoder_duration.unwrap_or(0)
                         };
                         shared.set_duration_ms(duration_ms);
-                        let player = Player::connect_new(sink.as_ref().unwrap().mixer());
+                        // The mixer samples the queue's format on registration.
+                        let (player, output) = Player::new();
                         player.set_volume(volume);
                         player.append(decoder);
-                        if start_ms > 0 && handle.is_none() {
-                            let _ = player.try_seek(Duration::from_millis(start_ms));
-                        }
-                        player.play();
+                        sink.mixer().add(output);
                         mode = Mode::Device {
+                            offset_ms: start_ms,
+                            listen: Listen::new(duration_ms, start_ms),
                             token,
                             duration_ms,
                             player,
@@ -481,7 +508,9 @@ fn audio_thread(
                         && !player.empty()
                     {
                         // On failure leave the normal end-of-track path intact.
-                        *next = Prepared::append(player, generation, duration_ms, bytes).ok();
+                        *next = Prepared::append(
+                            player, output_format(sink.as_ref().unwrap()), generation, duration_ms, bytes,
+                        ).ok();
                     }
                 }
                 Command::ClearNext { token } => {
@@ -544,6 +573,8 @@ fn audio_thread(
                 Command::Seek { position_ms } => match &mut mode {
                     Mode::Device {
                         player,
+                        offset_ms,
+                        listen,
                         stream,
                         duration_ms,
                         bytes,
@@ -551,55 +582,39 @@ fn audio_thread(
                         ..
                     } => {
                         let target = position_ms.min(*duration_ms);
-                        let was_paused = player.is_paused();
-                        let seeked_directly = if was_paused || stream.is_some() {
-                            false
+                        let sink = sink.as_ref().unwrap();
+                        let format = output_format(sink);
+                        let (fresh, output) = Player::new();
+                        fresh.set_volume(volume);
+                        if player.is_paused() {
+                            fresh.pause();
+                        }
+                        if let Some(handle) = stream.as_mut().filter(|_| bytes.is_empty()) {
+                            let source = handle.restart(target);
+                            *handle = source.handle.clone();
+                            fresh.append(UniformSourceIterator::new(source, format.0, format.1));
                         } else {
-                            player.try_seek(Duration::from_millis(target)).is_ok()
-                        };
-                        if seeked_directly {
-                            shared.set_position_ms(target);
-                        } else if let Some(sink) = sink.as_ref() {
-                            // Formats such as MP3 can be forward-seek-only.
-                            // Rebuild from retained bytes and move forward
-                            // from the start to the requested position. Update
-                            // the clock first so the UI responds immediately.
-                            shared.set_position_ms(target);
-                            if let Some(handle) = stream.as_mut().filter(|_| bytes.is_empty()) {
-                                // Before Complete there are no retained bytes. Replay the
-                                // growing response on a worker, even for a paused player.
-                                let source = handle.restart(target);
-                                *handle = source.handle.clone();
-                                let fresh = Player::connect_new(sink.mixer());
-                                fresh.set_volume(volume);
-                                if was_paused {
-                                    fresh.pause();
+                            match Pcm::open(bytes.clone(), target, format) {
+                                Ok(source) => {
+                                    *stream = None;
+                                    fresh.append(source);
                                 }
-                                fresh.append(source);
-                                *player = fresh;
-                            } else if let Ok(decoder) = crate::decoder::open(bytes.clone()) {
-                                *stream = None;
-                                let fresh = Player::connect_new(sink.mixer());
-                                fresh.set_volume(volume);
-                                fresh.append(decoder);
-                                fresh.play();
-                                if target > 0 {
-                                    let _ = fresh.try_seek(Duration::from_millis(target));
+                                Err(error) => {
+                                    log::warn!("could not seek to {target} ms: {error}");
+                                    shared.outstanding_seeks.fetch_sub(seeks, Ordering::Release);
+                                    continue;
                                 }
-                                if was_paused {
-                                    fresh.pause();
-                                }
-                                if let Some(item) = next.take() {
-                                    *next = Prepared::append(
-                                        &fresh,
-                                        item.generation,
-                                        item.duration_ms,
-                                        item.bytes,
-                                    )
-                                    .ok();
-                                }
-                                *player = fresh;
                             }
+                        }
+                        *player = fresh;
+                        *offset_ms = target;
+                        listen.last_ms = target;
+                        shared.set_position_ms(target);
+                        sink.mixer().add(output);
+                        if let Some(item) = next.take() {
+                            *next = Prepared::append(
+                                player, format, item.generation, item.duration_ms, item.bytes,
+                            ).ok();
                         }
                     }
                     Mode::Silent {
@@ -638,6 +653,8 @@ fn audio_thread(
                 token,
                 duration_ms,
                 player,
+                offset_ms,
+                listen,
                 stream,
                 next,
                 bytes,
@@ -651,6 +668,8 @@ fn audio_thread(
                     let previous = *token;
                     *token += 1;
                     *duration_ms = item.duration_ms;
+                    *offset_ms = 0;
+                    *listen = Listen::new(*duration_ms, 0);
                     *bytes = item.bytes;
                     *stream = None;
                     shared.set_token(*token);
@@ -665,10 +684,13 @@ fn audio_thread(
                     ended = Some((*token, *duration_ms));
                 } else if shared.state() == PlaybackState::Playing {
                     let pos = stream.as_ref().map_or_else(
-                        || player.get_pos().as_millis() as u64,
+                        || *offset_ms + player.get_pos().as_millis() as u64,
                         |handle| handle.position_ms(),
                     );
                     shared.set_position_ms(pos);
+                    if listen.advance(pos) {
+                        let _ = events.send(AudioEvent::Scrobble { token: *token });
+                    }
                 }
             }
             Mode::Silent {
@@ -731,14 +753,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scrobble_once_at_66_percent_of_actual_playback() {
+        let mut listen = Listen::new(100_000, 0);
+        assert!(!listen.advance(65_999));
+        assert!(!listen.advance(65_999));
+        assert!(listen.advance(66_000));
+        assert!(!listen.advance(99_999));
+        let mut resumed = Listen::new(100_000, 10_000);
+        assert!(!resumed.advance(30_000));
+        resumed.last_ms = 90_000;
+        assert!(!resumed.advance(99_000));
+        resumed.last_ms = 0;
+        assert!(!resumed.advance(36_999));
+        assert!(resumed.advance(37_000));
+        assert!(!Listen::new(0, 0).advance(100_000));
+    }
+
+    // Compare to a single contiguous span, independent of codec packet sizes.
+    fn reference(data: bytes::Bytes, format: Format) -> impl Iterator<Item = f32> {
+        let decoder = crate::decoder::open(data).unwrap();
+        let buffer = rodio::buffer::SamplesBuffer::new(
+            decoder.channels(), decoder.sample_rate(), decoder.collect::<Vec<_>>(),
+        );
+        UniformSourceIterator::new(buffer, format.0, format.1)
+    }
+
+    #[test]
     fn prepared_tracks_join_at_the_exact_sample_and_can_be_replaced() {
         let first = bytes::Bytes::from_static(include_bytes!("../../dev/fixtures/test-tone.opus"));
-        let second = bytes::Bytes::from(tone_wav(330., 250, 48000));
+        let second = bytes::Bytes::from(tone_wav(330., 175, 44100));
+        let format = Format(2.try_into().unwrap(), 48000.try_into().unwrap());
         for replace in [false, true] {
             let (player, mut output) = Player::new();
-            player.append(crate::decoder::open(first.clone()).unwrap());
+            player.append(Pcm::open(first.clone(), 0, format).unwrap());
             if replace {
-                let removed = Prepared::append(&player, 1, 250, second.clone()).unwrap();
+                let removed = Prepared::append(&player, format, 1, 250, second.clone()).unwrap();
                 assert_eq!(removed.input.clear(), 1);
             }
             let next = if replace {
@@ -746,15 +795,35 @@ mod tests {
             } else {
                 second.clone()
             };
-            let _next = Prepared::append(&player, 2, 250, next.clone()).unwrap();
+            let _next = Prepared::append(&player, format, 2, 250, next.clone()).unwrap();
             for data in [first.clone(), next] {
-                let expected: Vec<_> = crate::decoder::open(data).unwrap().collect();
+                let expected: Vec<_> = reference(data, format).collect();
                 let actual: Vec<_> = output.by_ref().take(expected.len()).collect();
                 assert_eq!(actual.len(), expected.len());
                 assert!(actual == expected, "gap, overlap or unexpected track");
             }
             output.next();
             assert!(player.empty());
+        }
+    }
+
+    #[test]
+    fn seeked_audio_joins_at_eof_through_the_device_mixer() {
+        let format = Format(2.try_into().unwrap(), 48000.try_into().unwrap());
+        let opus = bytes::Bytes::from_static(include_bytes!("../../dev/fixtures/test-tone.opus"));
+        let wav = bytes::Bytes::from(tone_wav(440., 159, 44100));
+        let (mixer, output) = rodio::mixer::mixer(format.0, format.1);
+        let (player, queue) = Player::new();
+        player.append(Pcm::open(opus.clone(), 100, format).unwrap());
+        mixer.add(queue);
+        let _next = Prepared::append(&player, format, 1, 159, wav.clone()).unwrap();
+        let mut seeked = crate::decoder::open(opus).unwrap();
+        seeked.try_seek(Duration::from_millis(100)).unwrap();
+        let expected: Vec<_> = seeked.chain(reference(wav, format)).collect();
+        let actual: Vec<_> = output.take(expected.len()).collect();
+        assert_eq!(actual.len(), expected.len());
+        for (index, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(got, want, "mismatch at sample {index}");
         }
     }
 
@@ -769,7 +838,12 @@ mod tests {
         engine.play_bytes(7, wav.into(), 0, 220);
         let started = events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(started, AudioEvent::Started { token: 7 }));
-        let ended = events.recv_timeout(Duration::from_secs(4)).unwrap();
+        let mut ended = events.recv_timeout(Duration::from_secs(4)).unwrap();
+        // A real device also reports the threshold before EOF. The silent
+        // fallback must never count a listen.
+        if matches!(ended, AudioEvent::Scrobble { token: 7 }) {
+            ended = events.recv_timeout(Duration::from_secs(4)).unwrap();
+        }
         assert!(matches!(ended, AudioEvent::Ended { token: 7 }));
         assert_eq!(engine.shared().state(), PlaybackState::Stopped);
         assert!(engine.shared().position() >= Duration::from_millis(200));

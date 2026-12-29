@@ -34,8 +34,9 @@ x11rb = "0.13"
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 objc2 = "0.6"
+block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSDictionary", "NSString", "NSValue"] }
 
 [profile.dev]
 opt-level = 1

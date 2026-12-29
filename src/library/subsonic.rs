@@ -348,17 +348,24 @@ impl SubsonicClient {
         params: &[(&str, &str)],
         mut ready: Option<(&str, tokio::sync::oneshot::Sender<crate::decoder::Stream>)>,
     ) -> Result<bytes::Bytes> {
-        let url = self.signed_url(endpoint, params)?;
-        let mut request = self.http.get(url);
-        if endpoint == "stream" {
-            // A transcode may be longer than the API timeout. The per-read
-            // timeout still catches a stalled connection.
-            request = request.timeout(std::time::Duration::from_secs(300));
-        }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|error| anyhow!("network error: {}", error.without_url()))?;
+        // Retry transient stream failures once, before a decoder has
+        // received any bytes. Never replay a partially played response.
+        let mut retry = endpoint == "stream";
+        let mut response = loop {
+            let url = self.signed_url(endpoint, params)?;
+            let mut request = self.http.get(url);
+            if endpoint == "stream" {
+                request = request.timeout(std::time::Duration::from_secs(300));
+            }
+            match request.send().await {
+                Ok(response) if retry && matches!(response.status().as_u16(), 502..=504) => {}
+                Err(error) if retry && (error.is_connect() || error.is_timeout()) => {}
+                Ok(response) => break response,
+                Err(error) => bail!("network error: {}", error.without_url()),
+            }
+            retry = false;
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        };
         let status = response.status();
         if !status.is_success() {
             bail!("server returned HTTP {}", status.as_u16());
@@ -649,4 +656,44 @@ fn album_data_from_raw(raw: RawAlbum) -> AlbumData {
         duration,
         tracks,
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stream_retries_a_temporary_gateway_failure() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let client = SubsonicClient::new(&url, "test", "test").unwrap();
+    let server = std::thread::spawn(move || {
+        for status in ["503 Service Unavailable", "200 OK"] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&socket).read_line(&mut request).unwrap();
+            assert!(request.contains("stream.view"));
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntone").unwrap();
+        }
+    });
+    assert_eq!(client.fetch_audio("tone", None).await.unwrap(), &b"tone"[..]);
+    server.join().unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn scrobble_submits_the_remote_track_id() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let client = SubsonicClient::new(&url, "test", "test").unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&socket).read_line(&mut request).unwrap();
+        assert!(request.starts_with("GET /rest/scrobble.view?"));
+        assert!(request.contains("&id=track-123&submission=true "));
+        let json = r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#;
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}", json.len()).unwrap();
+    });
+    client.scrobble("track-123", true).await.unwrap();
+    server.join().unwrap();
 }

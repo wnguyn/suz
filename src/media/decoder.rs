@@ -19,7 +19,11 @@ pub fn open(data: Bytes) -> anyhow::Result<Box<dyn Source + Send>> {
     if is_opus(&data) {
         Ok(Box::new(Opus::new(data)?))
     } else {
-        Ok(Box::new(rodio::Decoder::new(Cursor::new(data))?))
+        Ok(Box::new(rodio::Decoder::builder()
+            .with_byte_len(data.len() as u64)
+            .with_data(Cursor::new(data))
+            .with_gapless(true)
+            .build()?))
     }
 }
 

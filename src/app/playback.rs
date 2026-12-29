@@ -25,6 +25,7 @@ pub(super) struct Preload {
     song: Song,
     generation: u64,
     download: Download,
+    stream: Option<oneshot::Receiver<crate::decoder::Stream>>,
     _task: Task<()>,
 }
 
@@ -47,6 +48,22 @@ impl SuzApp {
             duration_ms: track.duration as u64 * 1000,
             transcode: self.transcode,
         })
+    }
+
+    pub(super) fn scrobble_current(&self) {
+        let Some((album, track, _, _)) = self.current_track_ref() else { return };
+        if self.server.as_ref().map(|server| server.id) != Some(album.server_id) {
+            return;
+        }
+        let Some(client) = self.client.lock().ok().and_then(|slot| slot.clone()) else {
+            return;
+        };
+        let id = track.remote_id.clone();
+        self.tokio.spawn(async move {
+            if let Err(error) = client.scrobble(&id, true).await {
+                log::warn!("could not submit scrobble: {error}");
+            }
+        });
     }
 
     fn successor(&self) -> Option<Current> {
@@ -146,10 +163,13 @@ impl SuzApp {
         let Some(song) = candidate else { return };
         self.preload_generation += 1;
         let generation = self.preload_generation;
+        // Manual Next can promote an in-flight Opus request without waiting
+        // for EOF or issuing a second request to the transcoder.
+        let (tx, rx) = oneshot::channel();
         let download = if &song == current {
             futures::future::ready(Ok(data.clone())).boxed().shared()
         } else {
-            self.download(song.clone(), true, None)
+            self.download(song.clone(), true, song.transcode.then_some(tx))
         };
         let pending = download.clone();
         let duration = song.duration_ms;
@@ -162,6 +182,9 @@ impl SuzApp {
                             .as_ref()
                             .is_some_and(|p| p.generation == generation)
                     {
+                        if let Some(preload) = &mut app.preload {
+                            preload.stream = None;
+                        }
                         app.audio.prepare(token, generation, bytes, duration);
                     }
                 });
@@ -171,6 +194,7 @@ impl SuzApp {
             song,
             generation,
             download,
+            stream: Some(rx),
             _task: task,
         });
     }
@@ -237,33 +261,34 @@ impl SuzApp {
             .preload
             .take()
             .filter(|p| p.song == song)
-            .map(|p| p.download);
+            .map(|p| (p.download, p.stream));
         self.loading = Some(cx.spawn(async move |this, cx| {
-            let bytes = match pending {
-                Some(pending) => pending.await.ok(),
-                None => None,
-            };
-            let result = match bytes {
-                Some(bytes) => Ok(bytes),
-                None => {
-                    let (tx, mut rx) = oneshot::channel();
-                    let progressive = song.transcode && start_ms == 0 && song.duration_ms > 0;
-                    let Ok(mut work) = this.update(cx, |app, _| {
-                        app.download(song.clone(), false, progressive.then_some(tx))
+            let mut pending = pending;
+            let result = loop {
+                let speculative = pending.is_some();
+                let (mut work, mut rx) = if let Some(pair) = pending.take() {
+                    pair
+                } else {
+                    let (tx, rx) = oneshot::channel();
+                    let Ok(work) = this.update(cx, |app, _| {
+                        app.download(song.clone(), false, song.transcode.then_some(tx))
                     }) else {
                         return;
                     };
-                    // A fast cache hit or a server returning another format
-                    // goes straight to the existing seekable decoder.
+                    (work, Some(rx))
+                };
+                let mut started = false;
+                let result = if let Some(rx) = rx.take() {
                     tokio::select! {
                         biased;
                         result = &mut work => result,
-                        stream = &mut rx => {
+                        stream = rx => {
                             if let Ok(stream) = stream {
+                                started = true;
                                 let _ = this.update(cx, |app, _| {
                                     if app.play_token == token {
                                         app.streaming = true;
-                                        let target = app.initial_position(0);
+                                        let target = app.initial_position(start_ms);
                                         let source = if target == 0 {
                                             stream
                                         } else {
@@ -276,6 +301,12 @@ impl SuzApp {
                             work.await
                         }
                     }
+                } else {
+                    work.await
+                };
+                // Data Saver may have deferred the speculative request.
+                if !speculative || started || result.is_ok() {
+                    break result;
                 }
             };
             let _ = this.update(cx, |app, cx| {

@@ -18,6 +18,8 @@ use crate::audio::{AudioEngine, AudioEvent, PlaybackState};
 mod background;
 pub(crate) mod commands;
 mod network;
+#[cfg(target_os = "macos")]
+mod now_playing;
 mod playback;
 mod queue;
 use crate::db::Db;
@@ -243,7 +245,6 @@ pub struct SuzApp {
     pub duration_ms: u64,
     pub volume: f32,
     pub play_token: u64,
-    pub audio_missing: bool,
 
     pub command: CommandState,
     pub help_open: bool,
@@ -254,6 +255,8 @@ pub struct SuzApp {
     pub g_pending: bool,
     pub last_window_title: String,
     pub last_saved: Instant,
+    #[cfg(target_os = "macos")]
+    controls: now_playing::Controls,
     tick_task: Option<Task<()>>,
     _quit: Subscription,
 
@@ -292,7 +295,6 @@ impl SuzApp {
     ) -> Self {
         let (audio, audio_events) = AudioEngine::new();
         let focus_handle = cx.focus_handle();
-        let video_available = audio.device_available();
         let quit = cx.on_app_quit(|this: &mut Self, cx| {
             this.save_playback_state(cx);
             let flushed = this.persistence.flush();
@@ -337,7 +339,6 @@ impl SuzApp {
             duration_ms: 0,
             volume: 0.8,
             play_token: 0,
-            audio_missing: !video_available,
             command: CommandState::default(),
             help_open: false,
             toast: None,
@@ -346,6 +347,8 @@ impl SuzApp {
             g_pending: false,
             last_window_title: String::new(),
             last_saved: Instant::now(),
+            #[cfg(target_os = "macos")]
+            controls: now_playing::Controls::new(),
             tick_task: None,
             _quit: quit,
             left_frac: 0.32,
@@ -379,10 +382,6 @@ impl SuzApp {
             app.load_background(path.into(), false, cx);
         }
         app.audio.set_volume(app.volume);
-        app.audio_missing = !app.audio.device_available();
-        if app.audio_missing {
-            log::warn!("no audio output device; playback will use the silent clock");
-        }
 
         let task = cx.spawn(async move |this, cx| {
             let mut interval_ms = 33;
@@ -873,6 +872,11 @@ impl SuzApp {
                         }
                     }
                 }
+                Ok(AudioEvent::Scrobble { token }) => {
+                    if token == self.play_token {
+                        self.scrobble_current();
+                    }
+                }
                 Ok(AudioEvent::Transition { token, generation }) => {
                     if token == self.play_token {
                         self.transition(generation, cx);
@@ -959,6 +963,8 @@ impl SuzApp {
                 changed = true;
             }
         }
+        #[cfg(target_os = "macos")]
+        self.update_controls(cx);
         changed
     }
 
